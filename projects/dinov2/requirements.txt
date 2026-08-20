@@ -1,0 +1,23 @@
+# eodino pipeline deps. Install torch separately with a CUDA 12.8+ build to match
+# the GPU (see README). Everything else is pip-installable on top.
+#
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+#   pip install -r requirements.txt
+
+# --- cloud I/O ---
+earthaccess>=0.11        # Earthdata Login + temporary DAAC S3 creds
+boto3>=1.34              # ARL GovCloud S3
+s3fs>=2024.6             # fsspec S3 backend used by earthaccess
+
+# --- hyperspectral / raster ---
+spectral>=0.23           # ENVI .hdr/.bin memmap reader (input PCA)
+numpy>=1.26
+scikit-learn>=1.4        # StandardScaler + IncrementalPCA (input PCA) + KMeans
+joblib>=1.3              # persist the fitted PCA model
+
+# --- imaging / viz ---
+pillow>=10.0             # tile encode/decode, overlay panels
+tqdm>=4.66
+
+# torch / torchvision are installed out-of-band (CUDA build) — required by
+# eodino.backbone, eodino.dataset, eodino.feature_pca, and upstream DINOv2.

@@ -1,0 +1,38 @@
+# Continued (light) DINOv2 SSL pretraining — Variant 2.
+#
+# Warm-starts ViT-L/14 from the official backbone weights and continues SSL on a
+# subset of the PCA tiles for a short schedule. Overrides upstream
+# dinov2/configs/ssl_default_config.yaml.
+#
+# Compatibility notes:
+#   - patch_size 14 (NOT the upstream default 16) so the arch matches the
+#     official dinov2_vitl14 weights we warm-start from.
+#   - crop sizes must be divisible by 14: global 224 (=16*14), local 98 (=7*14).
+#   - MODEL.WEIGHTS is set on the command line by scripts/pretrain_ssl.py to the
+#     downloaded official backbone. Only the backbone matches; SSL heads start
+#     random (expected for a light warm-start).
+#
+# Short by design: 5 epochs * 100 iters = ~500 iterations, single-GPU friendly.
+MODEL:
+  WEIGHTS: ''            # injected via CLI (opts) by pretrain_ssl.py
+
+train:
+  dataset_path: EODinoTiles:root=data/ssl_subset   # registered by eodino.ssl_dataset
+  batch_size_per_gpu: 16
+  num_workers: 6
+  OFFICIAL_EPOCH_LENGTH: 100
+
+student:
+  arch: vit_large
+  patch_size: 14
+  block_chunks: 4
+
+crops:
+  global_crops_size: 224
+  local_crops_size: 98
+
+optim:
+  epochs: 5
+  warmup_epochs: 1
+  warmup_teacher_temp_epochs: 1
+  freeze_last_layer_epochs: 1

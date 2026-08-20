@@ -1,0 +1,22 @@
+# AVIRIS-NG L2 Reflectance granules (ORNL DAAC) for the v1 PCA dataset.
+# .hdr/.bin pairs; build_pca_dataset.py downloads these to local scratch.
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200729t204735_corr_v2y1_img.hdr
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200729t204735_corr_v2y1_img.bin
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t182642_corr_v2y1_img.hdr
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t182642_corr_v2y1_img.bin
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t190859_corr_v2y1_img.hdr
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t190859_corr_v2y1_img.bin
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t192018_corr_v2y1_img.bin
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t192018_corr_v2y1_img.hdr
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t193625_corr_v2y1_img.hdr
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t193625_corr_v2y1_img.bin
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t195140_corr_v2y1_img.hdr
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t195140_corr_v2y1_img.bin
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t201606_corr_v2y1_img.hdr
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t201606_corr_v2y1_img.bin
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t203733_corr_v2y1_img.bin
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t203733_corr_v2y1_img.hdr
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t210227_corr_v2y1_img.bin
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t210227_corr_v2y1_img.hdr
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t213052_corr_v2y1_img.bin
+s3://ornl-cumulus-prod-protected/aviris/AVIRIS-NG_L2_Reflectance/data/ang20200731t213052_corr_v2y1_img.hdr
