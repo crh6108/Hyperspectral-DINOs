@@ -39,6 +39,8 @@ def parse_args():
     p.add_argument("--image-size", type=int, default=518, help="divisible by 14")
     p.add_argument("--out", default="outputs/infer")
     p.add_argument("--limit", type=int, default=0, help="cap tiles (0 = all)")
+    p.add_argument("--road-cluster", type=int, choices=[0, 1], default=None,
+                   help="force which KMeans cluster is 'road' (default: minority)")
     return p.parse_args()
 
 
@@ -62,7 +64,7 @@ def main():
         comps = feature_pca.feature_pca(tokens, n=3)
         image = dataset.load_tile(meta["path"])                          # (H,W,3) uint8
         overlay = feature_pca.to_overlay(comps, (gh, gw), image)
-        mask = feature_pca.road_mask(tokens, (gh, gw))
+        mask = feature_pca.road_mask(tokens, (gh, gw), road_cluster=args.road_cluster)
         feature_pca.save_panel(image, overlay, mask, out_dir / f"{meta['name']}.png")
         if (i + 1) % 10 == 0 or i + 1 == n:
             print(f"  {i + 1}/{n}")
