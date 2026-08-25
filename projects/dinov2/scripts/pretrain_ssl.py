@@ -16,7 +16,7 @@ What it does
 
 Usage (single GPU):
   conda run -n dinov2 python scripts/pretrain_ssl.py \
-      --tiles data/pca_tiles/tiles --fraction 0.3 \
+      --tiles data/pca_tiles --fraction 0.3 \
       --output outputs/ssl_vitl14 --gpus 1
 
 Heavy step — run on an EC2 GPU with enough memory for ViT-L SSL (an 8 GB card
@@ -39,14 +39,18 @@ CONFIG = ROOT / "configs" / "ssl_continued_vitl14.yaml"
 # --------------------------------------------------------------------------- #
 def make_subset(tiles: Path, subset: Path, fraction: float, seed: int = 0) -> int:
     import numpy as np
+    from eodino.dataset import find_tiles
     subset.mkdir(parents=True, exist_ok=True)
-    for old in subset.glob("*.npy"):
+    for old in find_tiles(subset):
         old.unlink()
-    paths = sorted(tiles.glob("*.npy"))
+    paths = find_tiles(tiles)
     rng = np.random.default_rng(seed)
     k = max(1, int(round(fraction * len(paths))))
     for p in [paths[i] for i in rng.permutation(len(paths))[:k]]:
-        (subset / p.name).symlink_to(p.resolve()) if hasattr(os, "symlink") else shutil.copy(p, subset / p.name)
+        try:
+            (subset / p.name).symlink_to(p.resolve())
+        except (OSError, NotImplementedError):
+            shutil.copy(p, subset / p.name)
     return k
 
 
@@ -81,7 +85,7 @@ def run_training(config_file: str, opts: list[str]):
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--tiles", default="data/pca_tiles/tiles")
+    p.add_argument("--tiles", default="data/pca_tiles")
     p.add_argument("--subset", default="data/ssl_subset")
     p.add_argument("--fraction", type=float, default=0.3)
     p.add_argument("--model", default="dinov2_vitl14")

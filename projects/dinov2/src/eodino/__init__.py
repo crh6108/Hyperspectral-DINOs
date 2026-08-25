@@ -3,25 +3,26 @@ eodino — Earth-observation DINOv2.
 
 Pipeline
 --------
-    granule list ──► [EC2] NASA Earthdata S3 (hyperspectral granules)
-                          │  input PCA  (your existing code, as reference)
-                          ▼
-                     PCA dataset ──► ARL S3 ──┬─► variant 1: off-the-shelf inference
-                                              └─► variant 2: SSL pretrain (EC2) → inference
+    ARL GovCloud S3 (pre-tiled, DINOv2-ready PCA tiles)
+                     │  aws.sync_prefix
+                     ▼
+                PCA tiles ──┬─► variant 1: off-the-shelf inference
+                            └─► variant 2: SSL pretrain (EC2) → inference
 
-Both variants consume the SAME PCA dataset. Road detection is the downstream
-task, evaluated qualitatively (no labels) via feature-PCA overlays.
+Dimensionality reduction (hyperspectral bands -> 3 channels) is done by a
+SEPARATE body of code that publishes already-tiled, /14-divisible PCA tiles to a
+prefix in the ARL bucket. This repo only *consumes* those tiles: both variants
+read the SAME PCA dataset. Road detection is the downstream task, evaluated
+qualitatively (no labels).
 
-Two unrelated PCAs — do not conflate:
-  - INPUT PCA   : hyperspectral bands -> 3 channels. One shared preprocessing
-                  step, produced once as a dataset on ARL S3 (see pca_dataset).
-  - FEATURE PCA : DINOv2 patch embeddings -> 3 components, for road-structure
-                  visualization only (see feature_pca).
+The only PCA left in this repo is the FEATURE PCA — DINOv2 patch embeddings -> 3
+components, for road-structure visualization only (see feature_pca). It is NOT
+the input dimensionality reduction, which lives elsewhere.
 """
 
 __all__ = [
-    "aws",          # cloud I/O: ORNL DAAC (read) + ARL GovCloud (write)
-    "pca_dataset",  # INPUT PCA: AVIRIS bands -> 3-channel tile dataset
+    "aws",          # cloud I/O: ARL GovCloud S3 (pull PCA tiles / push results)
+    "pca_dataset",  # resolve + sync the pre-tiled PCA source prefix
     "dataset",      # torch Dataset over the PCA tiles
     "backbone",     # load DINOv2 ViT + extract patch features
     "feature_pca",  # FEATURE PCA + road/not-road qualitative panels

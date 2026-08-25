@@ -60,7 +60,7 @@ def main():
         tensor, meta = ds[i]
         tokens = backbone.patch_features(model, tensor.unsqueeze(0))[0]  # (Np, C)
         comps = feature_pca.feature_pca(tokens, n=3)
-        image = np.load(meta["path"])                                    # (H,W,3) uint8
+        image = dataset.load_tile(meta["path"])                          # (H,W,3) uint8
         overlay = feature_pca.to_overlay(comps, (gh, gw), image)
         mask = feature_pca.road_mask(tokens, (gh, gw))
         feature_pca.save_panel(image, overlay, mask, out_dir / f"{meta['name']}.png")

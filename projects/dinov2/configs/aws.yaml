@@ -1,19 +1,14 @@
 # AWS names/locations for the eodino pipeline. NO SECRETS — credentials come
-# from ~/.netrc (Earthdata) and the boto3 chain / named profile (ARL GovCloud).
+# from the boto3 chain / a named profile (ARL GovCloud).
 #
 # These mirror the env vars read by eodino.aws.AwsConfig.from_env(). Export them
 # (or rely on the built-in defaults) before running the scripts.
 
-earthdata:
-  # NASA ORNL DAAC hosts AVIRIS-NG L2 Reflectance (commercial partition, us-west-2).
-  daac: ORNL_CLOUD          # EODINO_EARTHDATA_DAAC
-  region: us-west-2         # EODINO_EARTHDATA_REGION
-  # login via ~/.netrc (machine urs.earthdata.nasa.gov) or
-  # EARTHDATA_USERNAME / EARTHDATA_PASSWORD
-
 arl:
-  # Destination for the PCA-tile dataset (GovCloud, aws-us-gov partition).
+  # One GovCloud bucket (aws-us-gov partition). The pre-tiled PCA dataset is
+  # pulled from `pca_prefix`; results/workspace live under `prefix`.
   bucket: xmera-user-663684808208-us-gov-west-1-an   # EODINO_ARL_BUCKET
-  prefix: crh6108/                                   # EODINO_ARL_PREFIX
+  prefix: crh6108/                                   # EODINO_ARL_PREFIX (results / workspace)
+  pca_prefix: crh6108/pca_tiles/v1/                  # EODINO_PCA_PREFIX (pre-tiled PCA source)
   region: us-gov-west-1                              # EODINO_ARL_REGION
   profile: ""                                        # EODINO_ARL_PROFILE (blank = default chain)
