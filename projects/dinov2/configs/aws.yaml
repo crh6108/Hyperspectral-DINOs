@@ -9,6 +9,6 @@ arl:
   # pulled from `pca_prefix`; results/workspace live under `prefix`.
   bucket: xmera-user-663684808208-us-gov-west-1-an   # EODINO_ARL_BUCKET
   prefix: crh6108/                                   # EODINO_ARL_PREFIX (results / workspace)
-  pca_prefix: crh6108/pca_tiles/v1/                  # EODINO_PCA_PREFIX (pre-tiled PCA source)
+  pca_prefix: crh6108/pca_tiles/                     # EODINO_PCA_PREFIX (pre-tiled PCA source)
   region: us-gov-west-1                              # EODINO_ARL_REGION
   profile: ""                                        # EODINO_ARL_PROFILE (blank = default chain)

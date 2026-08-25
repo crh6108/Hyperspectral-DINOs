@@ -14,7 +14,7 @@ DINOv2 reads tiles from fast local disk instead of an S3 GET per access.
 Usage (on the EC2 run host):
   conda run -n dinov2 python scripts/sync_pca_tiles.py            # configured source
   conda run -n dinov2 python scripts/sync_pca_tiles.py \
-      --s3-prefix s3://xmera-user-663684808208-us-gov-west-1-an/crh6108/pca_tiles/v1 \
+      --s3-prefix s3://xmera-user-663684808208-us-gov-west-1-an/crh6108/pca_tiles \
       --local data/pca_tiles --list
 
 Source / bucket / region / profile default to configs/aws.yaml (env-overridable);

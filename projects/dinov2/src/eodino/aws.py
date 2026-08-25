@@ -26,7 +26,7 @@ ARL_BUCKET_DEFAULT = "xmera-user-663684808208-us-gov-west-1-an"
 ARL_PREFIX_DEFAULT = "crh6108/"
 ARL_REGION_DEFAULT = "us-gov-west-1"
 # The pre-tiled PCA dataset lives under this key prefix in the same bucket.
-PCA_PREFIX_DEFAULT = "crh6108/pca_tiles/v1/"
+PCA_PREFIX_DEFAULT = "crh6108/pca_tiles/"
 
 
 # --------------------------------------------------------------------------- #
@@ -126,3 +126,27 @@ def sync_prefix(s3_prefix_uri: str, local_dir: str | os.PathLike, cfg: Optional[
         if not dest.exists():
             download(uri, dest, cfg)
     return root
+
+
+def upload_dir(
+    local_dir: str | os.PathLike,
+    s3_prefix_uri: str,
+    cfg: Optional[AwsConfig] = None,
+    pattern: str = "*",
+) -> int:
+    """Upload every file under ``local_dir`` to ``s3_prefix_uri`` (recursive).
+
+    Preserves the tree beneath ``local_dir`` as the key suffix. Returns the count
+    uploaded. Used to push inference results (``outputs/``) back to the workspace
+    prefix so they survive EC2 teardown.
+    """
+    root = Path(local_dir)
+    base = s3_prefix_uri.rstrip("/")
+    n = 0
+    for path in sorted(root.rglob(pattern)):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        upload(path, f"{base}/{rel}", cfg)
+        n += 1
+    return n

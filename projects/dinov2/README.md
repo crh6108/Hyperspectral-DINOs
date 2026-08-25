@@ -49,7 +49,7 @@ that instance's scratch disk, not your laptop. A small dev GPU (e.g. RTX PRO
 - **ARL (GovCloud):** standard boto3 chain or a named profile via
   `EODINO_ARL_PROFILE`. Bucket defaults to
   `s3://xmera-user-663684808208-us-gov-west-1-an/` (`us-gov-west-1`); the
-  pre-tiled PCA source is the `pca_prefix` (`crh6108/pca_tiles/v1/`).
+  pre-tiled PCA source is the `pca_prefix` (`crh6108/pca_tiles/`).
 - All names/regions are overridable via env / `configs/aws.yaml`; no secrets in
   the repo.
 
