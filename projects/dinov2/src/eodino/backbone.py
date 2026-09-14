@@ -13,6 +13,7 @@ official weights.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -63,12 +64,56 @@ def load_backbone(
         state = torch.load(str(checkpoint), map_location="cpu")
         state = state.get("model", state.get("teacher", state))  # tolerate wrappers
         state = {k.replace("backbone.", ""): v for k, v in state.items()}
+        state = _flatten_block_chunks(state)
+        # A continued-SSL checkpoint may store pos_embed at the SSL crop grid
+        # (e.g. 224px -> 257 tokens) while inference builds the model at a larger
+        # image size (518px -> 1370 tokens). The ViT interpolates pos_embed at
+        # forward anyway, but load_state_dict still errors on the shape mismatch,
+        # so interpolate it to the model's grid here.
+        if "pos_embed" in state and hasattr(model, "pos_embed"):
+            want = model.pos_embed.shape[1]
+            if state["pos_embed"].shape[1] != want:
+                state["pos_embed"] = _interp_pos_embed(state["pos_embed"], want)
         missing, unexpected = model.load_state_dict(state, strict=False)
         if missing or unexpected:
             print(f"[backbone] loaded {checkpoint} "
                   f"(missing={len(missing)}, unexpected={len(unexpected)})")
 
     return model.to(device).eval()
+
+
+def _flatten_block_chunks(state: dict) -> dict:
+    """Remap chunked ViT block keys (``block_chunks>0``) to flat keys.
+
+    Continued-SSL training runs with ``student.block_chunks=4``, so blocks are
+    grouped as ``blocks.{chunk}.{global_idx}.*`` — DINOv2 front-pads each chunk
+    with ``nn.Identity`` so the second index is the *global* block index. The
+    inference model builds flat (``block_chunks=0`` -> ``blocks.{idx}.*``), so
+    dropping the chunk index yields matching keys. A no-op on flat checkpoints
+    (e.g. the official weights), which never match the two-index pattern.
+    """
+    pat = re.compile(r"^blocks\.\d+\.(\d+)\.")
+    return {pat.sub(r"blocks.\1.", k): v for k, v in state.items()}
+
+
+def _interp_pos_embed(pos: torch.Tensor, want_tokens: int) -> torch.Tensor:
+    """Resize a ViT ``pos_embed`` (1, 1+g0**2, C) to have ``want_tokens`` tokens.
+
+    Keeps the leading CLS token and bicubically resamples the square patch grid.
+    """
+    import math
+
+    cls, patch = pos[:, :1], pos[:, 1:]
+    g0 = int(round(math.sqrt(patch.shape[1])))
+    g1 = int(round(math.sqrt(want_tokens - 1)))
+    if g0 * g0 != patch.shape[1] or g1 * g1 != want_tokens - 1 or g0 == g1:
+        return pos
+    c = patch.shape[-1]
+    grid = patch.reshape(1, g0, g0, c).permute(0, 3, 1, 2).float()
+    grid = torch.nn.functional.interpolate(
+        grid, size=(g1, g1), mode="bicubic", align_corners=False)
+    grid = grid.permute(0, 2, 3, 1).reshape(1, g1 * g1, c).to(pos.dtype)
+    return torch.cat([cls, grid], dim=1)
 
 
 @torch.no_grad()

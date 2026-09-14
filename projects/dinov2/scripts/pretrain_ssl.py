@@ -54,31 +54,83 @@ def make_subset(tiles: Path, subset: Path, fraction: float, seed: int = 0) -> in
     return k
 
 
-def export_official_weights(model_name: str, dest: Path) -> Path:
+def _interp_pos_embed(pos, new_grid: int):
+    """Resize a ViT ``pos_embed`` (1, 1+old**2, C) to (1, 1+new_grid**2, C).
+
+    The official ViT-L/14 was trained at 518px (37x37 patch grid); the light SSL
+    run uses 224px global crops (16x16). Bicubically interpolating the positional
+    grid lets the warm-start keep positional information instead of dropping
+    pos_embed on the shape mismatch (the model would otherwise reinit it random).
+    """
+    import math
+    import torch
+    cls, patch = pos[:, :1], pos[:, 1:]
+    n = patch.shape[1]
+    old = int(round(math.sqrt(n)))
+    if old * old != n or old == new_grid:
+        return pos
+    c = patch.shape[-1]
+    grid = patch.reshape(1, old, old, c).permute(0, 3, 1, 2).float()
+    grid = torch.nn.functional.interpolate(
+        grid, size=(new_grid, new_grid), mode="bicubic", align_corners=False)
+    grid = grid.permute(0, 2, 3, 1).reshape(1, new_grid * new_grid, c).to(pos.dtype)
+    return torch.cat([cls, grid], dim=1)
+
+
+def _remap_backbone_sd(sd: dict, crop_size: int = 224, patch: int = 14) -> dict:
+    """Backbone state_dict -> SSLMetaArch-shaped {student,teacher}.backbone.* dict.
+
+    ``pos_embed`` is interpolated to the SSL global-crop grid so it transfers
+    instead of being dropped on the size mismatch.
+    """
+    sd = sd.get("model", sd.get("teacher", sd)) if isinstance(sd, dict) else sd
+    sd = {k.replace("backbone.", ""): v for k, v in sd.items()}
+    new_grid = crop_size // patch
+    remapped = {}
+    for k, v in sd.items():
+        if k == "pos_embed":
+            v = _interp_pos_embed(v, new_grid)
+        remapped[f"student.backbone.{k}"] = v
+        remapped[f"teacher.backbone.{k}"] = v
+    return remapped
+
+
+def export_official_weights(model_name: str, dest: Path, crop_size: int = 224) -> Path:
     """Download official backbone, remap to student/teacher.backbone, save checkpoint."""
     import torch
     dest.parent.mkdir(parents=True, exist_ok=True)
     backbone = torch.hub.load("facebookresearch/dinov2", model_name, pretrained=True)
-    sd = backbone.state_dict()
-    remapped = {}
-    for k, v in sd.items():
-        remapped[f"student.backbone.{k}"] = v
-        remapped[f"teacher.backbone.{k}"] = v
-    torch.save({"model": remapped}, dest)
+    torch.save({"model": _remap_backbone_sd(backbone.state_dict(), crop_size)}, dest)
+    return dest
+
+
+def remap_local_weights(src: Path, dest: Path, crop_size: int = 224) -> Path:
+    """Remap an already-downloaded backbone .pth (no network — air-gapped EC2).
+
+    Reads the official ``dinov2_vitl14_pretrain.pth`` (a bare backbone state_dict)
+    and writes the same SSLMetaArch-shaped checkpoint as export_official_weights.
+    """
+    import torch
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    sd = torch.load(str(src), map_location="cpu")
+    torch.save({"model": _remap_backbone_sd(sd, crop_size)}, dest)
     return dest
 
 
 # --------------------------------------------------------------------------- #
 # Under torchrun: register dataset + hand off to upstream
 # --------------------------------------------------------------------------- #
-def run_training(config_file: str, opts: list[str]):
+def run_training(config_file: str, output: str, opts: list[str]):
     from eodino import ssl_dataset
     ssl_dataset.register("EODinoTiles")  # teach upstream about our tiles
 
     sys.path.insert(0, str(ROOT / "external" / "dinov2"))
     from dinov2.train.train import get_args_parser, main  # type: ignore
 
-    argv = ["--config-file", config_file, "--no-resume", *opts]
+    # Upstream setup() appends `train.output_dir=abspath(args.output_dir)` to the
+    # opts LAST, overriding anything we pass via opts — so the output dir must go
+    # through --output-dir, not train.output_dir=...
+    argv = ["--config-file", config_file, "--output_dir", output, "--no-resume", *opts]
     args = get_args_parser(add_help=False).parse_args(argv)
     main(args)
 
@@ -89,8 +141,14 @@ def parse_args():
     p.add_argument("--subset", default="data/ssl_subset")
     p.add_argument("--fraction", type=float, default=0.3)
     p.add_argument("--model", default="dinov2_vitl14")
+    p.add_argument("--local-weights", default=None,
+                   help="remap this already-downloaded backbone .pth instead of "
+                        "fetching from torch.hub (required on the air-gapped EC2)")
     p.add_argument("--weights", default="checkpoints/dinov2_vitl14_sslinit.pth")
     p.add_argument("--output", default="outputs/ssl_vitl14")
+    p.add_argument("--global-crop-size", type=int, default=224,
+                   help="must match crops.global_crops_size in the config; sets "
+                        "the pos_embed interpolation target grid (size/14)")
     p.add_argument("--gpus", type=int, default=1)
     p.add_argument("--config", default=str(CONFIG))
     # internal: set when we are the torchrun child
@@ -103,23 +161,32 @@ def main():
 
     if args._run:
         # We are inside torchrun. `extra` carries the upstream opts overrides.
-        run_training(args.config, extra)
+        run_training(args.config, args.output, extra)
         return
 
     # rank-0 prep
     n = make_subset(Path(args.tiles), Path(args.subset), args.fraction)
     print(f"[prep] SSL subset: {n} tiles -> {args.subset}")
-    weights = export_official_weights(args.model, Path(args.weights))
-    print(f"[prep] official weights remapped -> {weights}")
+    if args.local_weights:
+        weights = remap_local_weights(
+            Path(args.local_weights), Path(args.weights), args.global_crop_size)
+        print(f"[prep] local weights remapped -> {weights}")
+    else:
+        weights = export_official_weights(
+            args.model, Path(args.weights), args.global_crop_size)
+        print(f"[prep] official weights remapped -> {weights}")
 
+    # NB: output_dir is passed via --output-dir (see run_training), not opts.
     opts = [
         f"train.dataset_path=EODinoTiles:root={args.subset}",
-        f"train.output_dir={args.output}",
         f"MODEL.WEIGHTS={weights}",
+        *extra,  # forward raw upstream overrides, e.g. train.batch_size_per_gpu=8
     ]
     cmd = [
-        "torchrun", f"--nproc_per_node={args.gpus}", "--standalone",
-        str(Path(__file__).resolve()), "--_run", "--config", args.config, *opts,
+        sys.executable, "-m", "torch.distributed.run",
+        f"--nproc_per_node={args.gpus}", "--standalone",
+        str(Path(__file__).resolve()), "--_run",
+        "--config", args.config, "--output", args.output, *opts,
     ]
     print("[launch]", " ".join(cmd))
     subprocess.run(cmd, check=True)
