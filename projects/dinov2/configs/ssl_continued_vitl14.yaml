@@ -6,8 +6,11 @@
 #
 # Compatibility notes:
 #   - patch_size 14 (NOT the upstream default 16) so the arch matches the
-#     official dinov2_vitl14 weights we warm-start from.
-#   - crop sizes must be divisible by 14: global 224 (=16*14), local 98 (=7*14).
+#     official dinov2_vitl14 weights we warm-start from. Override with
+#     pretrain_ssl.py --patch-size {1,2,7,14} (it also resamples the warm-start
+#     conv kernel + pos_embed); crop sizes below stay divisible by all of those.
+#   - crop sizes must be divisible by patch_size: global 224, local 98
+#     (both divide by 1, 2, 7 and 14).
 #   - MODEL.WEIGHTS is set on the command line by scripts/pretrain_ssl.py to the
 #     downloaded official backbone. Only the backbone matches; SSL heads start
 #     random (expected for a light warm-start).

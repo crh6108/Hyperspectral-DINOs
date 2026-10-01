@@ -77,11 +77,28 @@ def _interp_pos_embed(pos, new_grid: int):
     return torch.cat([cls, grid], dim=1)
 
 
+def _interp_patch_embed(w, new_patch: int):
+    """Resize a patch_embed conv weight ``(C, 3, k, k)`` to ``(C, 3, new, new)``.
+
+    The official backbone was trained at patch 14; warm-starting a model built
+    with a different patch size needs the conv kernel resampled to that size, or
+    the weight is dropped on the shape mismatch (reinit random). No-op when equal.
+    """
+    import torch
+    k = w.shape[-1]
+    if k == new_patch:
+        return w
+    resized = torch.nn.functional.interpolate(
+        w.float(), size=(new_patch, new_patch), mode="bicubic", align_corners=False)
+    return resized.to(w.dtype)
+
+
 def _remap_backbone_sd(sd: dict, crop_size: int = 224, patch: int = 14) -> dict:
     """Backbone state_dict -> SSLMetaArch-shaped {student,teacher}.backbone.* dict.
 
-    ``pos_embed`` is interpolated to the SSL global-crop grid so it transfers
-    instead of being dropped on the size mismatch.
+    ``pos_embed`` is interpolated to the SSL global-crop grid (crop_size/patch) and
+    ``patch_embed.proj`` to the target patch size, so both transfer instead of
+    being dropped on the shape mismatch when ``patch`` differs from the official 14.
     """
     sd = sd.get("model", sd.get("teacher", sd)) if isinstance(sd, dict) else sd
     sd = {k.replace("backbone.", ""): v for k, v in sd.items()}
@@ -90,21 +107,25 @@ def _remap_backbone_sd(sd: dict, crop_size: int = 224, patch: int = 14) -> dict:
     for k, v in sd.items():
         if k == "pos_embed":
             v = _interp_pos_embed(v, new_grid)
+        elif k == "patch_embed.proj.weight":
+            v = _interp_patch_embed(v, patch)
         remapped[f"student.backbone.{k}"] = v
         remapped[f"teacher.backbone.{k}"] = v
     return remapped
 
 
-def export_official_weights(model_name: str, dest: Path, crop_size: int = 224) -> Path:
+def export_official_weights(
+        model_name: str, dest: Path, crop_size: int = 224, patch: int = 14) -> Path:
     """Download official backbone, remap to student/teacher.backbone, save checkpoint."""
     import torch
     dest.parent.mkdir(parents=True, exist_ok=True)
     backbone = torch.hub.load("facebookresearch/dinov2", model_name, pretrained=True)
-    torch.save({"model": _remap_backbone_sd(backbone.state_dict(), crop_size)}, dest)
+    torch.save({"model": _remap_backbone_sd(backbone.state_dict(), crop_size, patch)}, dest)
     return dest
 
 
-def remap_local_weights(src: Path, dest: Path, crop_size: int = 224) -> Path:
+def remap_local_weights(
+        src: Path, dest: Path, crop_size: int = 224, patch: int = 14) -> Path:
     """Remap an already-downloaded backbone .pth (no network — air-gapped EC2).
 
     Reads the official ``dinov2_vitl14_pretrain.pth`` (a bare backbone state_dict)
@@ -113,7 +134,7 @@ def remap_local_weights(src: Path, dest: Path, crop_size: int = 224) -> Path:
     import torch
     dest.parent.mkdir(parents=True, exist_ok=True)
     sd = torch.load(str(src), map_location="cpu")
-    torch.save({"model": _remap_backbone_sd(sd, crop_size)}, dest)
+    torch.save({"model": _remap_backbone_sd(sd, crop_size, patch)}, dest)
     return dest
 
 
@@ -148,7 +169,12 @@ def parse_args():
     p.add_argument("--output", default="outputs/ssl_vitl14")
     p.add_argument("--global-crop-size", type=int, default=224,
                    help="must match crops.global_crops_size in the config; sets "
-                        "the pos_embed interpolation target grid (size/14)")
+                        "the pos_embed interpolation target grid (size/patch-size)")
+    p.add_argument("--patch-size", type=int, default=14, choices=[1, 2, 7, 14],
+                   help="ViT patch-embedding size. Overrides student.patch_size in "
+                        "the config, sets the pos_embed grid (crop/patch), and "
+                        "resamples the official patch14 conv kernel to this size. "
+                        "--global-crop-size must be divisible by this.")
     p.add_argument("--gpus", type=int, default=1)
     p.add_argument("--config", default=str(CONFIG))
     # internal: set when we are the torchrun child
@@ -164,22 +190,31 @@ def main():
         run_training(args.config, args.output, extra)
         return
 
+    if args.global_crop_size % args.patch_size != 0:
+        raise SystemExit(
+            f"--global-crop-size {args.global_crop_size} must be divisible by "
+            f"--patch-size {args.patch_size}")
+
     # rank-0 prep
     n = make_subset(Path(args.tiles), Path(args.subset), args.fraction)
     print(f"[prep] SSL subset: {n} tiles -> {args.subset}")
     if args.local_weights:
         weights = remap_local_weights(
-            Path(args.local_weights), Path(args.weights), args.global_crop_size)
+            Path(args.local_weights), Path(args.weights),
+            args.global_crop_size, args.patch_size)
         print(f"[prep] local weights remapped -> {weights}")
     else:
         weights = export_official_weights(
-            args.model, Path(args.weights), args.global_crop_size)
+            args.model, Path(args.weights), args.global_crop_size, args.patch_size)
         print(f"[prep] official weights remapped -> {weights}")
 
     # NB: output_dir is passed via --output-dir (see run_training), not opts.
+    # student.patch_size goes through opts so the arch matches the remapped weights;
+    # an explicit student.patch_size=... in `extra` still wins (appended last).
     opts = [
         f"train.dataset_path=EODinoTiles:root={args.subset}",
         f"MODEL.WEIGHTS={weights}",
+        f"student.patch_size={args.patch_size}",
         *extra,  # forward raw upstream overrides, e.g. train.batch_size_per_gpu=8
     ]
     cmd = [

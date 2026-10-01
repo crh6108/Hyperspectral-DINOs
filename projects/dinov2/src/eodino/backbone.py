@@ -42,6 +42,7 @@ def load_backbone(
     source: str = "hub",
     checkpoint: Optional[str | Path] = None,
     device: Optional[torch.device] = None,
+    patch_size: int = 14,
 ) -> torch.nn.Module:
     """Load a DINOv2 ViT in eval mode.
 
@@ -52,19 +53,37 @@ def load_backbone(
     source     : ``"hub"`` downloads official weights; ``"local"`` builds the
                  architecture from the vendored submodule (no download).
     checkpoint : path to a local state_dict (Variant 2 — continued-SSL weights).
+    patch_size : patch-embedding size for the ViT. The name (e.g. ``vitl14``) fixes
+                 the arch *width/depth*; ``patch_size`` is a separate constructor
+                 kwarg, so it can differ from the ``14`` in the name. Only 14 has
+                 official pretrained weights, so ``source="hub", pretrained=True``
+                 with ``patch_size != 14`` will fail on the strict weight load —
+                 pass a matching local ``checkpoint`` for other patch sizes.
     """
     device = device or device_auto()
 
     if source == "local" or checkpoint is not None:
-        model = torch.hub.load(str(SUBMODULE), name, source="local", pretrained=False)
+        model = torch.hub.load(
+            str(SUBMODULE), name, source="local", pretrained=False, patch_size=patch_size)
     else:
-        model = torch.hub.load("facebookresearch/dinov2", name, pretrained=pretrained)
+        model = torch.hub.load(
+            "facebookresearch/dinov2", name, pretrained=pretrained, patch_size=patch_size)
 
     if checkpoint is not None:
-        state = torch.load(str(checkpoint), map_location="cpu")
+        # weights_only=False: DINOv2 training checkpoints embed numpy scalars
+        # (iteration, etc.); these are our own artifacts, so it's safe.
+        state = torch.load(str(checkpoint), map_location="cpu", weights_only=False)
         state = state.get("model", state.get("teacher", state))  # tolerate wrappers
-        state = {k.replace("backbone.", ""): v for k, v in state.items()}
+        state = _extract_backbone(state)
         state = _flatten_block_chunks(state)
+        # If the checkpoint's patch_embed kernel differs from the model's patch
+        # size (e.g. loading patch14 weights into a patch7 model), resample it so
+        # load_state_dict doesn't error on the conv-weight shape mismatch.
+        if "patch_embed.proj.weight" in state and hasattr(model, "patch_embed"):
+            want_k = model.patch_embed.proj.weight.shape[-1]
+            if state["patch_embed.proj.weight"].shape[-1] != want_k:
+                state["patch_embed.proj.weight"] = _interp_patch_embed(
+                    state["patch_embed.proj.weight"], want_k)
         # A continued-SSL checkpoint may store pos_embed at the SSL crop grid
         # (e.g. 224px -> 257 tokens) while inference builds the model at a larger
         # image size (518px -> 1370 tokens). The ViT interpolates pos_embed at
@@ -80,6 +99,25 @@ def load_backbone(
                   f"(missing={len(missing)}, unexpected={len(unexpected)})")
 
     return model.to(device).eval()
+
+
+def _extract_backbone(state: dict) -> dict:
+    """Pull a plain ViT backbone state_dict out of a checkpoint.
+
+    Handles three shapes:
+      * DINOv2 SSLMetaArch training checkpoints (``model_*.rank_0.pth``), whose
+        keys are prefixed ``teacher.backbone.`` / ``student.backbone.`` alongside
+        ``*.dino_head.*`` and loss centers. The teacher (EMA) backbone is
+        preferred — it's the standard choice for downstream feature extraction and
+        is more stable than the student.
+      * bare backbones prefixed only with ``backbone.`` (legacy behaviour).
+      * already-flat backbones (the ``backbone.`` replace is then a no-op).
+    """
+    for prefix in ("teacher.backbone.", "student.backbone."):
+        keys = [k for k in state if k.startswith(prefix)]
+        if keys:
+            return {k[len(prefix):]: state[k] for k in keys}
+    return {k.replace("backbone.", ""): v for k, v in state.items()}
 
 
 def _flatten_block_chunks(state: dict) -> dict:
@@ -116,12 +154,27 @@ def _interp_pos_embed(pos: torch.Tensor, want_tokens: int) -> torch.Tensor:
     return torch.cat([cls, grid], dim=1)
 
 
+def _interp_patch_embed(w: torch.Tensor, new_patch: int) -> torch.Tensor:
+    """Resize a patch_embed conv weight ``(C, 3, k, k)`` to ``(C, 3, new, new)``.
+
+    Bicubically resamples the spatial kernel so official patch14 weights can warm-
+    start a model built with a different patch size. A no-op when ``k == new``.
+    """
+    k = w.shape[-1]
+    if k == new_patch:
+        return w
+    resized = torch.nn.functional.interpolate(
+        w.float(), size=(new_patch, new_patch), mode="bicubic", align_corners=False)
+    return resized.to(w.dtype)
+
+
 @torch.no_grad()
 def patch_features(model: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
     """Dense patch tokens for a batch of images.
 
-    ``x`` is ``(B, 3, H, W)`` with H, W divisible by 14. Returns ``(B, Np, C)``
-    patch embeddings (CLS token excluded) via ``get_intermediate_layers``.
+    ``x`` is ``(B, 3, H, W)`` with H, W divisible by the model's patch size.
+    Returns ``(B, Np, C)`` patch embeddings (CLS excluded) via
+    ``get_intermediate_layers``.
     """
     x = x.to(next(model.parameters()).device)
     feats = model.get_intermediate_layers(x, n=1, reshape=False)[0]
