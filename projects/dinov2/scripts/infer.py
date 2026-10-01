@@ -26,7 +26,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from eodino import backbone, dataset, feature_pca  # noqa: E402
+from eodino import aws, backbone, dataset, feature_pca, metrics  # noqa: E402
 
 
 def parse_args():
@@ -36,7 +36,12 @@ def parse_args():
     p.add_argument("--model", default="dinov2_vitl14")
     p.add_argument("--source", choices=["hub", "local"], default="hub")
     p.add_argument("--checkpoint", default=None, help="local SSL weights (Variant 2)")
-    p.add_argument("--image-size", type=int, default=518, help="divisible by 14")
+    p.add_argument("--patch-size", type=int, default=14, choices=[1, 2, 7, 14],
+                   help="ViT patch-embedding size. Only 14 has official pretrained "
+                        "weights; other sizes need a matching local --checkpoint "
+                        "(--source local). --image-size must be divisible by this.")
+    p.add_argument("--image-size", type=int, default=518,
+                   help="divisible by --patch-size")
     p.add_argument("--out", default="outputs/infer")
     p.add_argument("--limit", type=int, default=0, help="cap tiles (0 = all)")
     p.add_argument("--kmeans-k", type=int, default=2,
@@ -48,7 +53,23 @@ def parse_args():
                    help="force which cluster (0..k-1) is 'road' -> binary mask. "
                         "Default: k=2 uses the minority cluster; k>2 shows all "
                         "clusters colorized so you can pick the road index.")
+    p.add_argument("--labels", default=None,
+                   help="GT label raster(s) -> writes <out>/metrics.png + metrics.json. "
+                        "A local file (one whole-scene GT), a local dir (files named "
+                        "<tile-name>.<ext>), or an s3:// file/prefix. 0 = unlabeled.")
+    p.add_argument("--label-key", default=None,
+                   help="variable name inside a .mat/.npz label file (auto if unambiguous)")
     return p.parse_args()
+
+
+def resolve_labels(spec: str) -> Path:
+    """Local path for ``--labels``, syncing from S3 first when given an s3:// URI."""
+    if not spec.startswith("s3://"):
+        return Path(spec)
+    dest = Path("data/hs_labels")
+    if spec.endswith("/"):
+        return aws.sync_prefix(spec, dest)        # needs s3:ListBucket
+    return aws.download(spec, dest / Path(spec).name)
 
 
 def main():
@@ -56,17 +77,33 @@ def main():
     if args.road_cluster is not None and not (0 <= args.road_cluster < args.kmeans_k):
         raise SystemExit(
             f"--road-cluster must be in [0, {args.kmeans_k - 1}] for k={args.kmeans_k}")
+    if args.image_size % args.patch_size != 0:
+        raise SystemExit(
+            f"--image-size {args.image_size} must be divisible by "
+            f"--patch-size {args.patch_size}")
     ds = dataset.PCATileDataset(
         args.data, s3_prefix=args.s3_prefix, image_size=args.image_size
     )
     model = backbone.load_backbone(
         args.model, pretrained=args.source == "hub",
-        source=args.source, checkpoint=args.checkpoint,
+        source=args.source, checkpoint=args.checkpoint, patch_size=args.patch_size,
     )
-    gh, gw = backbone.grid_shape((args.image_size, args.image_size))
+    gh, gw = backbone.grid_shape((args.image_size, args.image_size), patch=args.patch_size)
     out_dir = Path(args.out)
     n = len(ds) if args.limit <= 0 else min(args.limit, len(ds))
     print(f"Running {args.model} over {n} tiles -> {out_dir}")
+
+    acc, gt_files, gt_cache = None, {}, {}
+    if args.labels:
+        gt_files = metrics.find_label_files(resolve_labels(args.labels))
+        if not gt_files:
+            raise SystemExit(f"no label files found for --labels {args.labels}")
+        gt_cache = {k: metrics.load_labels(f, args.label_key) for k, f in gt_files.items()}
+        class_ids = sorted({int(c) for g in gt_cache.values() for c in np.unique(g) if c > 0})
+        if len(class_ids) < 2:
+            raise SystemExit(f"need >= 2 labeled classes, found {class_ids}")
+        acc = metrics.MetricsAccumulator(class_ids)
+        print(f"Metrics on: {len(class_ids)} classes {class_ids}, KMeans k={len(class_ids)}")
 
     for i in range(n):
         tensor, meta = ds[i]
@@ -81,10 +118,29 @@ def main():
             mask = feature_pca.road_mask(tokens, (gh, gw), road_cluster=args.road_cluster,
                                          k=args.kmeans_k, fg=fg)
         feature_pca.save_panel(image, overlay, mask, out_dir / f"{meta['name']}.png")
+
+        if acc is not None:
+            hw = image.shape[:2]
+            valid = image.max(axis=-1) > args.bg_threshold               # real-data pixels
+            recon = feature_pca.to_overlay(comps, (gh, gw), image, alpha=1.0, fg=fg)
+            acc.add_reconstruction(recon, image, valid)
+            gt = gt_cache.get(meta["name"], gt_cache.get("*"))
+            if gt is None:
+                print(f"  [warn] no label file for tile {meta['name']}; skipped in accuracy")
+            else:
+                clusters = feature_pca.cluster_labels(tokens, (gh, gw), k=acc.k, fg=fg)
+                acc.add_classification(metrics.resize_nearest(clusters, hw),
+                                       metrics.resize_nearest(gt, hw), valid)
         if (i + 1) % 10 == 0 or i + 1 == n:
             print(f"  {i + 1}/{n}")
 
     print(f"Done. Panels in {out_dir}")
+    if acc is not None:
+        s = acc.summary()
+        title = f"{args.model} ({args.source}" + (f": {args.checkpoint}" if args.checkpoint else "") + ")"
+        report = metrics.save_report(s, out_dir, title=title)
+        print(f"OA {s['overall_accuracy']:.4f} | AA {s['average_accuracy']:.4f} | "
+              f"MSE {s['mse']:.5f} (aligned {s['mse_aligned']:.5f}) -> {report}")
 
 
 if __name__ == "__main__":

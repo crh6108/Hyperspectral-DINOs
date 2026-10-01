@@ -143,6 +143,20 @@ def _cluster(
     return labels
 
 
+def cluster_labels(
+    tokens: torch.Tensor,
+    grid_hw: tuple[int, int],
+    k: int,
+    fg: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Raw KMeans(``k``) labels as a ``(gh, gw)`` int map; background is ``-1``.
+
+    Same clustering (and ``random_state``) as :func:`road_mask` /
+    :func:`cluster_colormap`, exposed for quantitative scoring.
+    """
+    return _cluster(tokens, k, fg).reshape(grid_hw)
+
+
 def road_mask(
     tokens: torch.Tensor,
     grid_hw: tuple[int, int],

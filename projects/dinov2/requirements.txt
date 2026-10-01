@@ -13,6 +13,8 @@ scikit-learn>=1.4        # KMeans road_mask (feature_pca)
 
 # --- imaging / viz ---
 pillow>=10.0             # tile decode, overlay panels
+matplotlib>=3.8          # metrics.png report (eodino.metrics)
+scipy>=1.11              # Hungarian cluster->class matching, .mat label loading
 tqdm>=4.66
 
 # torch / torchvision are installed out-of-band (CUDA build) — required by
