@@ -37,21 +37,49 @@ CONFIG = ROOT / "configs" / "ssl_continued_vitl14.yaml"
 # --------------------------------------------------------------------------- #
 # Prep (rank-0, before torchrun)
 # --------------------------------------------------------------------------- #
-def make_subset(tiles: Path, subset: Path, fraction: float, seed: int = 0) -> int:
+def _link_tiles(paths, subset: Path, prefix: str = "") -> int:
+    """Symlink (copy as fallback) each tile into ``subset`` with an optional name prefix."""
+    for p in paths:
+        dest = subset / f"{prefix}{p.name}"
+        try:
+            dest.symlink_to(p.resolve())
+        except (OSError, NotImplementedError):
+            shutil.copy(p, dest)
+    return len(paths)
+
+
+def make_subset(tiles: Path, subset: Path, fraction: float, seed: int = 0,
+                benchmark_tiles: Path | None = None,
+                benchmark_fraction: float = 0.0) -> tuple[int, int]:
+    """Rebuild ``subset`` from a ``fraction`` of the PCA tiles, optionally mixing in a
+    ``benchmark_fraction`` of the HS benchmark tiles.
+
+    Benchmark tiles are taken only from each scene's ``<scene>/tiles/`` dir, so the GT
+    rasters under ``<scene>/labels/`` (``.npy``, which ``find_tiles`` would otherwise
+    pick up) never leak into the unlabeled SSL pool. They are linked with a ``bench_``
+    name prefix to avoid colliding with PCA tile names. Returns ``(n_pca, n_bench)``.
+    """
     import numpy as np
     from eodino.dataset import find_tiles
     subset.mkdir(parents=True, exist_ok=True)
     for old in find_tiles(subset):
         old.unlink()
-    paths = find_tiles(tiles)
     rng = np.random.default_rng(seed)
+
+    paths = find_tiles(tiles)
     k = max(1, int(round(fraction * len(paths))))
-    for p in [paths[i] for i in rng.permutation(len(paths))[:k]]:
-        try:
-            (subset / p.name).symlink_to(p.resolve())
-        except (OSError, NotImplementedError):
-            shutil.copy(p, subset / p.name)
-    return k
+    pca = [paths[i] for i in rng.permutation(len(paths))[:k]]
+    n_pca = _link_tiles(pca, subset)
+
+    n_bench = 0
+    if benchmark_tiles and benchmark_fraction > 0:
+        bench_paths = [p for d in sorted(Path(benchmark_tiles).glob("*/tiles"))
+                       for p in find_tiles(d)]
+        if bench_paths:
+            kb = max(1, int(round(benchmark_fraction * len(bench_paths))))
+            bench = [bench_paths[i] for i in rng.permutation(len(bench_paths))[:kb]]
+            n_bench = _link_tiles(bench, subset, prefix="bench_")
+    return n_pca, n_bench
 
 
 def _interp_pos_embed(pos, new_grid: int):
@@ -161,6 +189,13 @@ def parse_args():
     p.add_argument("--tiles", default="data/pca_tiles")
     p.add_argument("--subset", default="data/ssl_subset")
     p.add_argument("--fraction", type=float, default=0.3)
+    p.add_argument("--benchmark-tiles", default=None,
+                   help="dir of prepared HS benchmark scenes (<scene>/tiles/*); a "
+                        "fraction of these tiles is folded into the SSL subset when "
+                        "--benchmark-fraction > 0. GT under <scene>/labels is ignored.")
+    p.add_argument("--benchmark-fraction", type=float, default=0.0,
+                   help="fraction of benchmark tiles to mix into SSL pretraining "
+                        "(0 = none; the unlabeled pool is PCA tiles only)")
     p.add_argument("--model", default="dinov2_vitl14")
     p.add_argument("--local-weights", default=None,
                    help="remap this already-downloaded backbone .pth instead of "
@@ -196,8 +231,11 @@ def main():
             f"--patch-size {args.patch_size}")
 
     # rank-0 prep
-    n = make_subset(Path(args.tiles), Path(args.subset), args.fraction)
-    print(f"[prep] SSL subset: {n} tiles -> {args.subset}")
+    n_pca, n_bench = make_subset(
+        Path(args.tiles), Path(args.subset), args.fraction,
+        benchmark_tiles=Path(args.benchmark_tiles) if args.benchmark_tiles else None,
+        benchmark_fraction=args.benchmark_fraction)
+    print(f"[prep] SSL subset: {n_pca} PCA + {n_bench} benchmark tiles -> {args.subset}")
     if args.local_weights:
         weights = remap_local_weights(
             Path(args.local_weights), Path(args.weights),
