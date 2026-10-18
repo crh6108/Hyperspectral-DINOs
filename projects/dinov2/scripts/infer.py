@@ -59,6 +59,12 @@ def parse_args():
                         "<tile-name>.<ext>), or an s3:// file/prefix. 0 = unlabeled.")
     p.add_argument("--label-key", default=None,
                    help="variable name inside a .mat/.npz label file (auto if unambiguous)")
+    p.add_argument("--k-folds", type=int, default=0,
+                   help="k-fold CV of a supervised LogisticRegression linear probe on "
+                        "the labeled patches (needs --labels); writes <out>/cv_metrics.png "
+                        "+ cv_metrics.json. 0 = off (default).")
+    p.add_argument("--cv-seed", type=int, default=0,
+                   help="shuffle seed for the k-fold tile split")
     return p.parse_args()
 
 
@@ -93,7 +99,10 @@ def main():
     n = len(ds) if args.limit <= 0 else min(args.limit, len(ds))
     print(f"Running {args.model} over {n} tiles -> {out_dir}")
 
+    if args.k_folds and not args.labels:
+        raise SystemExit("--k-folds needs --labels (the probe trains on the GT rasters)")
     acc, gt_files, gt_cache = None, {}, {}
+    cv_tiles = [] if args.k_folds else None
     if args.labels:
         gt_files = metrics.find_label_files(resolve_labels(args.labels))
         if not gt_files:
@@ -131,6 +140,10 @@ def main():
                 clusters = feature_pca.cluster_labels(tokens, (gh, gw), k=acc.k, fg=fg)
                 acc.add_classification(metrics.resize_nearest(clusters, hw),
                                        metrics.resize_nearest(gt, hw), valid)
+                if cv_tiles is not None:
+                    X, y = metrics.patch_pixel_samples(tokens, gt, (gh, gw), fg, class_ids)
+                    if len(y):
+                        cv_tiles.append((X, y))
         if (i + 1) % 10 == 0 or i + 1 == n:
             print(f"  {i + 1}/{n}")
 
@@ -141,6 +154,22 @@ def main():
         report = metrics.save_report(s, out_dir, title=title)
         print(f"OA {s['overall_accuracy']:.4f} | AA {s['average_accuracy']:.4f} | "
               f"MSE {s['mse']:.5f} (aligned {s['mse_aligned']:.5f}) -> {report}")
+
+    if cv_tiles is not None:
+        title = f"{args.model} ({args.source}" + (f": {args.checkpoint}" if args.checkpoint else "") + ")"
+        try:
+            # Patches are pooled across tiles; folds clamp to the rarest class count
+            # inside kfold_linear_probe, so cv["n_folds"] reports what actually ran.
+            cv = metrics.kfold_linear_probe(cv_tiles, class_ids, args.k_folds, args.cv_seed)
+        except ValueError as e:
+            print(f"  [warn] linear probe skipped: {e}")
+        else:
+            cv_report = metrics.save_cv_report(
+                cv, out_dir, title=f"Linear-probe {cv['n_folds']}-fold CV — {title}")
+            print(f"CV OA {cv['overall_accuracy']:.4f} ± {cv['oa_std']:.4f} | "
+                  f"AA {cv['average_accuracy']:.4f} ± {cv['aa_std']:.4f} "
+                  f"({cv['n_folds']} folds over {cv['n_tiles']} tiles, "
+                  f"{cv['n_labeled_pixels']:,} labeled px) -> {cv_report}")
 
 
 if __name__ == "__main__":
