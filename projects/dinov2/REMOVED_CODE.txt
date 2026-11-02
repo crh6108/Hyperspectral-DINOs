@@ -1,0 +1,1654 @@
+REMOVED_CODE.txt  --  bookkeeping for the cleanup that added tile-level --split, the results
+workbook, native-size patch tiles, and the mlp / logreg / kmeans heads.
+
+Everything below was DELETED or REPLACED. It is kept here verbatim so nothing is lost, and so you
+can see what each removal was and why.
+
+Line numbers refer to the working-tree files as they were when the cleanup started. That includes
+your then-uncommitted edits to scripts/infer.py, scripts/prepare_hs_benchmarks.py,
+scripts/summarize_trial.py and src/eodino/metrics.py, and the then-untracked
+scripts/run_ots_mlp3_3cv.sh (which was NOT in git, so this file is its only copy).
+The other files match git HEAD (063fca9) before the cleanup.
+
+Contents
+  A. Shell scripts replaced by scripts/run_benchmark.sh
+  B. src/eodino/metrics.py     (per-tile Hungarian OA, pixel-pooled CV, two reports)
+  C. src/eodino/dataset.py     (resize transform, unused split())
+  D. src/eodino/backbone.py    (EMB_DIM, hub/local/pretrained flags, duplicated helpers)
+  E. src/eodino/feature_pca.py (cluster_labels)
+  F. src/eodino/aws.py         (per-file client upload_dir)
+  G. scripts/infer.py          (old CLI + scoring loop)
+  H. scripts/prepare_hs_benchmarks.py (aspect-ratio tiling)
+  I. scripts/summarize_trial.py       (per-scene CSV summaries)
+  J. scripts/pretrain_ssl.py   (benchmark-tile mixing, duplicated interpolation helpers)
+  K. requirements.txt
+
+####################################################################################################
+# A. SHELL SCRIPTS  (replaced by scripts/run_benchmark.sh)
+####################################################################################################
+
+====================================================================================================
+A1. run_hs_benchmarks.sh
+  from : scripts/run_hs_benchmarks.sh, original lines 1-48
+  why  : four near-identical run scripts collapsed into one parametrized run_benchmark.sh; this one ran unsupervised KMeans scoring only (no probe).
+----------------------------------------------------------------------------------------------------
+#!/usr/bin/env bash
+# Prepare the HS benchmark cubes, run infer.py (+ metrics) per scene, then push the
+# trial to s3://<bucket>/crh6108/results/<trial>/. Safe to run unattended.
+# Run on the EC2 host from ~/dinov2 with data/hs_raw/ already synced from S3.
+#
+#   bash scripts/run_hs_benchmarks.sh <trial> <patch> <k|classes> [checkpoint]
+#
+#   bash scripts/run_hs_benchmarks.sh inf_patchsize14_kmeans2_trial1 14 2
+#   bash scripts/run_hs_benchmarks.sh inf_patchsize2_kmeansk_trial1 2 classes \
+#        outputs/ssl_patchsize2/model_final.rank_0.pth
+#
+# k=classes sets --kmeans-k to each scene's number of GT classes. Scenes without GT
+# (KSC) have no class count, so they use $NOGT_K (default 13, KSC's published count).
+set -uo pipefail
+
+TRIAL=${1:-inf_patchsize14_kmeans2_trial1}
+PATCH=${2:-14}
+K=${3:-2}
+CKPT=${4:-checkpoints/dinov2_vitl14_pretrain.pth}
+NOGT_K=${NOGT_K:-13}
+PY=.venv/bin/python
+OUT=outputs/$TRIAL
+
+$PY scripts/prepare_hs_benchmarks.py --raw data/hs_raw --out data/hs_bench || exit 1
+
+failed=()
+for dir in data/hs_bench/*/; do
+  scene=$(basename "$dir")
+  labels=()
+  k=$K
+  if [ -d "$dir/labels" ]; then
+    labels=(--labels "$dir/labels")
+    if [ "$K" = "classes" ]; then
+      k=$($PY -c "import glob,numpy as np; print(len({int(c) for f in glob.glob('$dir/labels/*.npy') for c in np.unique(np.load(f)) if c > 0}))")
+    fi
+  elif [ "$K" = "classes" ]; then
+    k=$NOGT_K
+  fi
+  echo "=== $scene (patch $PATCH, kmeans-k $k) $(date +%T) ==="
+  $PY scripts/infer.py --data "$dir/tiles" --model dinov2_vitl14 --source local \
+      --checkpoint "$CKPT" --patch-size "$PATCH" --kmeans-k "$k" \
+      "${labels[@]}" --out "$OUT/$scene" || { echo "!!! $scene FAILED"; failed+=("$scene"); }
+done
+
+$PY scripts/summarize_trial.py "$OUT" || true
+echo "=== pushing $OUT $(date +%T) ==="
+$PY scripts/push_results.py --local "$OUT"
+echo "=== ALL DONE $(date +%T); failed scenes: ${failed[*]:-none} ==="
+
+====================================================================================================
+A2. run_ssl_benchmark.sh
+  from : scripts/run_ssl_benchmark.sh, original lines 1-70
+  why  : replaced by `run_benchmark.sh --ssl`. Its benchmark-tile mixing (--benchmark-fraction) was removed so test scenes stay unseen by SSL.
+----------------------------------------------------------------------------------------------------
+#!/usr/bin/env bash
+# One SSL-pretrain -> scored-inference experiment, end to end, pushed to S3.
+#
+# Continues DINOv2 SSL pretraining (ViT-L/14) on the PCA tiles, optionally mixing in
+# a fraction of the HS-SingleScene benchmark tiles, then runs scored inference over
+# every HS benchmark scene (KMeans k = each scene's GT class count) and pushes both
+# the results and the trained weights to s3://<bucket>/crh6108/.
+#
+#   bash scripts/run_ssl_benchmark.sh <benchmark_fraction> <run_name>
+#
+#   bash scripts/run_ssl_benchmark.sh 0   ssl_patchsize14_kmeansk_benchmark0
+#   bash scripts/run_ssl_benchmark.sh 0.3 ssl_patchsize14_kmeansk_benchmark30
+#
+# Run on the EC2 host from ~/dinov2 with data/pca_tiles/ and data/hs_raw/ already
+# present. XFORMERS_ENABLE_TRITON=1 is required on the Tesla T4 (sm_75); harmless on
+# sm>=8.0 GPUs. NOGT_K (default 13, KSC's published count) sets the visual k for
+# scenes without GT.
+#
+# SSL_BATCH: per-GPU batch (default 8). The config's 16 OOMs patch-14 ViT-L on the
+# 15 GB T4; 8 fits with headroom. Drop to 4 on an even smaller card. Run time is set
+# by the iteration schedule (~500 iters), not the batch size.
+set -uo pipefail
+export XFORMERS_ENABLE_TRITON=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+BENCH_FRACTION=${1:?usage: run_ssl_benchmark.sh <benchmark_fraction> <run_name>}
+NAME=${2:?usage: run_ssl_benchmark.sh <benchmark_fraction> <run_name>}
+PATCH=14
+PCA_FRACTION=${PCA_FRACTION:-1.0}   # fraction of the 136 PCA tiles used for SSL
+SSL_BATCH=${SSL_BATCH:-8}           # per-GPU batch; config's 16 OOMs the T4 at patch 14
+NOGT_K=${NOGT_K:-13}
+PY=.venv/bin/python
+OUT=outputs/$NAME
+CKPT=$OUT/model_final.rank_0.pth
+
+echo "=== [$NAME] prepare HS benchmarks $(date +%T) ==="
+$PY scripts/prepare_hs_benchmarks.py --raw data/hs_raw --out data/hs_bench || exit 1
+
+echo "=== [$NAME] SSL pretrain (patch $PATCH, pca_frac $PCA_FRACTION, bench_frac $BENCH_FRACTION) $(date +%T) ==="
+$PY scripts/pretrain_ssl.py \
+    --tiles data/pca_tiles --fraction "$PCA_FRACTION" --patch-size "$PATCH" \
+    --local-weights checkpoints/dinov2_vitl14_pretrain.pth \
+    --benchmark-tiles data/hs_bench --benchmark-fraction "$BENCH_FRACTION" \
+    --output "$OUT" --gpus 1 "train.batch_size_per_gpu=$SSL_BATCH" || exit 1
+
+[ -f "$CKPT" ] || { echo "!!! no checkpoint at $CKPT after SSL"; exit 1; }
+
+failed=()
+for dir in data/hs_bench/*/; do
+  scene=$(basename "$dir")
+  labels=()
+  k=$NOGT_K
+  if [ -d "$dir/labels" ]; then
+    labels=(--labels "$dir/labels")
+    k=$($PY -c "import glob,numpy as np; print(len({int(c) for f in glob.glob('$dir/labels/*.npy') for c in np.unique(np.load(f)) if c > 0}))")
+  fi
+  echo "=== [$NAME] $scene (patch $PATCH, kmeans-k $k) $(date +%T) ==="
+  $PY scripts/infer.py --data "$dir/tiles" --model dinov2_vitl14 --source local \
+      --checkpoint "$CKPT" --patch-size "$PATCH" --kmeans-k "$k" \
+      "${labels[@]}" --out "$OUT/$scene" || { echo "!!! $scene FAILED"; failed+=("$scene"); }
+done
+
+$PY scripts/summarize_trial.py "$OUT" || true
+
+echo "=== [$NAME] push results -> results/$NAME $(date +%T) ==="
+$PY scripts/push_results.py --local "$OUT" --dest "results/$NAME"
+echo "=== [$NAME] push weights -> weights/$NAME $(date +%T) ==="
+$PY scripts/push_results.py --local "$OUT" --dest "weights/$NAME" --pattern "model_final.rank_0.pth"
+
+echo "=== [$NAME] ALL DONE $(date +%T); failed scenes: ${failed[*]:-none} ==="
+
+====================================================================================================
+A3. run_ssl_probe_kcv10.sh
+  from : scripts/run_ssl_probe_kcv10.sh, original lines 1-67
+  why  : replaced by `run_benchmark.sh --ssl --head logreg --split "90 10 1"` (10-fold CV is a 90:10 ratio now, but over PATCHES split at random instead of labeled pixels).
+----------------------------------------------------------------------------------------------------
+#!/usr/bin/env bash
+# One SSL-pretrain -> scored-inference-with-linear-probe-CV experiment, pushed to S3.
+#
+# Deviates from run_ssl_benchmark.sh in three ways, per the requested experiment:
+#   1. SSL pretrains on the UNLABELED pca_tiles only (--benchmark-fraction 0; no
+#      benchmark tiles mixed into SSL). The "benchmark30" in the name refers to the
+#      downstream 30:70 labeled split, not SSL mixing.
+#   2. Each scored infer.py run adds --k-folds 10: a pooled 10-fold linear-probe CV
+#      over labeled PIXEL samples (train on folds, score the held-out fold), writing
+#      cv_metrics.{png,json} alongside the unsupervised metrics.{png,json}.
+#   3. Results and weights are pushed to the fixed S3 folder name below.
+#
+#   bash scripts/run_ssl_probe_kcv10.sh
+#
+# Run on the EC2 host (Tesla T4, sm_75) from ~/dinov2 with data/pca_tiles/ and
+# data/hs_raw/ present and checkpoints/dinov2_vitl14_pretrain.pth staged.
+set -uo pipefail
+export XFORMERS_ENABLE_TRITON=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+NAME=ssl_patchsize14_kmeansk_benchmark30_kcv10
+PATCH=14
+KFOLDS=10
+SSL_BATCH=${SSL_BATCH:-8}            # per-GPU batch; config's 16 OOMs patch-14 ViT-L on the T4
+NOGT_K=${NOGT_K:-13}                 # visual KMeans k for scenes without GT (KSC)
+PY=.venv/bin/python
+OUT=outputs/$NAME
+CKPT=$OUT/model_final.rank_0.pth
+
+echo "=== [$NAME] prepare HS benchmarks $(date +%T) ==="
+$PY scripts/prepare_hs_benchmarks.py --raw data/hs_raw --out data/hs_bench || exit 1
+
+echo "=== [$NAME] SSL pretrain (patch $PATCH, UNLABELED pca_tiles, no bench mixing) $(date +%T) ==="
+$PY scripts/pretrain_ssl.py \
+    --tiles data/pca_tiles --fraction 1.0 --patch-size "$PATCH" \
+    --local-weights checkpoints/dinov2_vitl14_pretrain.pth \
+    --benchmark-fraction 0 \
+    --output "$OUT" --gpus 1 "train.batch_size_per_gpu=$SSL_BATCH" || exit 1
+
+[ -f "$CKPT" ] || { echo "!!! no checkpoint at $CKPT after SSL"; exit 1; }
+
+failed=()
+for dir in data/hs_bench/*/; do
+  scene=$(basename "$dir")
+  labels=()
+  kfold=()
+  k=$NOGT_K
+  if [ -d "$dir/labels" ]; then
+    labels=(--labels "$dir/labels")
+    kfold=(--k-folds "$KFOLDS")
+    k=$($PY -c "import glob,numpy as np; print(len({int(c) for f in glob.glob('$dir/labels/*.npy') for c in np.unique(np.load(f)) if c > 0}))")
+  fi
+  echo "=== [$NAME] $scene (patch $PATCH, kmeans-k $k) $(date +%T) ==="
+  $PY scripts/infer.py --data "$dir/tiles" --model dinov2_vitl14 --source local \
+      --checkpoint "$CKPT" --patch-size "$PATCH" --kmeans-k "$k" \
+      "${labels[@]}" "${kfold[@]}" --out "$OUT/$scene" \
+      || { echo "!!! $scene FAILED"; failed+=("$scene"); }
+done
+
+$PY scripts/summarize_trial.py "$OUT" || true
+
+echo "=== [$NAME] push results -> results/$NAME $(date +%T) ==="
+$PY scripts/push_results.py --local "$OUT" --dest "results/$NAME"
+echo "=== [$NAME] push weights -> weights/$NAME $(date +%T) ==="
+$PY scripts/push_results.py --local "$OUT" --dest "weights/$NAME" --pattern "model_final.rank_0.pth"
+
+echo "=== [$NAME] ALL DONE $(date +%T); failed scenes: ${failed[*]:-none} ==="
+
+====================================================================================================
+A4. run_ots_mlp3_3cv.sh  (was UNTRACKED -- not in git)
+  from : scripts/run_ots_mlp3_3cv.sh, original lines 1-60
+  why  : replaced by `run_benchmark.sh <name> --ckpt checkpoints/dinov2_vitl14_pretrain.pth` (mlp head and 70:30 -> 3-fold CV are now the defaults).
+----------------------------------------------------------------------------------------------------
+#!/usr/bin/env bash
+# Off-the-shelf DINOv2 inference + 3-layer-MLP-probe 3-fold CV, pushed to S3.
+#
+# No SSL pretraining: this evaluates the STOCK ViT-L/14 backbone. Deviates from
+# run_ssl_probe_kcv10.sh in three ways, per the requested experiment:
+#   1. No SSL step. The backbone is the off-the-shelf ViT-L/14 (see "backbone" below).
+#   2. Each scored infer.py run uses --head mlp --k-folds 3: a pooled 3-fold CV of a
+#      small MLP probe (512,128 hidden + softmax over the scene's classes) over labeled
+#      PIXEL samples. 3 folds hold out ~33% per fold -> the "30% split" train/test.
+#      Writes cv_metrics.{png,json} alongside the unsupervised metrics.{png,json}.
+#   3. Only RESULTS are pushed (no weights) to the fixed S3 folder name below.
+#
+#   bash scripts/run_ots_mlp3_3cv.sh
+#
+# Run on the EC2 host from ~/dinov2 with data/hs_raw/ synced from S3.
+set -uo pipefail
+export XFORMERS_ENABLE_TRITON=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+NAME=ots_inf_mlp3_ps14_3cv_v1
+PATCH=14
+KFOLDS=3
+NOGT_K=${NOGT_K:-13}                 # visual KMeans k for scenes without GT (KSC)
+PY=.venv/bin/python
+OUT=outputs/$NAME
+
+# Off-the-shelf backbone. The ARL EC2 box is air-gapped, so "--source hub" (which
+# downloads official weights) will fail there; load the SAME stock ViT-L/14 weights
+# from the staged local checkpoint instead. On a networked host you can drop CKPT and
+# use `--source hub` (no --checkpoint) for the identical weights.
+CKPT=${CKPT:-checkpoints/dinov2_vitl14_pretrain.pth}
+[ -f "$CKPT" ] || { echo "!!! no stock checkpoint at $CKPT (stage it, or use --source hub on a networked host)"; exit 1; }
+
+echo "=== [$NAME] prepare HS benchmarks $(date +%T) ==="
+$PY scripts/prepare_hs_benchmarks.py --raw data/hs_raw --out data/hs_bench || exit 1
+
+failed=()
+for dir in data/hs_bench/*/; do
+  scene=$(basename "$dir")
+  labels=()
+  kfold=()
+  k=$NOGT_K
+  if [ -d "$dir/labels" ]; then
+    labels=(--labels "$dir/labels")
+    kfold=(--k-folds "$KFOLDS")
+    k=$($PY -c "import glob,numpy as np; print(len({int(c) for f in glob.glob('$dir/labels/*.npy') for c in np.unique(np.load(f)) if c > 0}))")
+  fi
+  echo "=== [$NAME] $scene (patch $PATCH, kmeans-k $k, head mlp) $(date +%T) ==="
+  $PY scripts/infer.py --data "$dir/tiles" --model dinov2_vitl14 --source local \
+      --checkpoint "$CKPT" --patch-size "$PATCH" --kmeans-k "$k" \
+      --head mlp "${labels[@]}" "${kfold[@]}" --out "$OUT/$scene" \
+      || { echo "!!! $scene FAILED"; failed+=("$scene"); }
+done
+
+$PY scripts/summarize_trial.py "$OUT" || true
+
+echo "=== [$NAME] push results -> results/$NAME (no weights) $(date +%T) ==="
+$PY scripts/push_results.py --local "$OUT" --dest "results/$NAME"
+
+echo "=== [$NAME] ALL DONE $(date +%T); failed scenes: ${failed[*]:-none} ==="
+
+####################################################################################################
+# B. src/eodino/metrics.py
+####################################################################################################
+
+====================================================================================================
+B0. module docstring (old)
+  from : src/eodino/metrics.py, original lines 1-26
+  why  : rewritten: the module now scores train/test patches with three heads instead of Hungarian-matched KMeans.
+----------------------------------------------------------------------------------------------------
+"""
+metrics — quantitative evaluation of the KMeans segmentation against GT labels.
+
+The qualitative pipeline (:mod:`eodino.feature_pca`) has no notion of class
+identity: KMeans cluster IDs are arbitrary and re-drawn per tile. To score it we
+
+  1. cluster each tile's foreground patch embeddings into ``k = n_classes`` groups,
+  2. map clusters -> classes with the Hungarian algorithm (maximizes agreement,
+     fit PER TILE because cluster IDs are not consistent across tiles),
+  3. accumulate one confusion matrix over all labeled pixels.
+
+Reported (see :meth:`MetricsAccumulator.summary`):
+  - overall accuracy          : trace(C) / sum(C)
+  - class accuracy            : per-class recall, plus their mean (average accuracy)
+  - confusion matrix          : rows = true class, cols = matched-cluster class
+  - feature-reconstruction MSE: the 3-comp feature PCA (as RGB, upsampled) vs the
+                                input PCA tile, on foreground pixels, in [0,1] units.
+
+Caveat on the MSE: feature-PCA components have arbitrary sign and order, so they
+are not aligned with the input PCA channels. ``mse`` is the literal comparison;
+``mse_aligned`` first fits the best per-tile affine map recon -> input (least
+squares), which removes that arbitrariness and is the more interpretable number.
+
+Hungarian matching is optimistic (it picks the best labeling after seeing GT), so
+treat OA as an upper bound on unsupervised separability, not a deployable score.
+"""
+
+====================================================================================================
+B1. patch_gt
+  from : src/eodino/metrics.py, original lines 91-98
+  why  : dead code: nothing called it.
+----------------------------------------------------------------------------------------------------
+def patch_gt(gt: np.ndarray, grid_hw: tuple[int, int]) -> np.ndarray:
+    """Pixel GT ``(H, W)`` -> per-patch GT ``(Np,)``, row-major over the grid.
+
+    Nearest-resizes the label raster down to the ``(gh, gw)`` patch grid and
+    flattens it, so the result lines up one-to-one with the ``(gh*gw, C)`` token
+    layout from :func:`eodino.backbone.patch_features`.
+    """
+    return resize_nearest(gt, grid_hw).reshape(-1)
+
+====================================================================================================
+B2. resize_nearest
+  from : src/eodino/metrics.py, original lines 83-88
+  why  : only used to resize cluster maps / GT to the tile size for the Hungarian path; images are no longer resized.
+----------------------------------------------------------------------------------------------------
+def resize_nearest(arr: np.ndarray, hw: tuple[int, int]) -> np.ndarray:
+    """Nearest-neighbour resize of a 2-D label/cluster map (no interpolation)."""
+    h, w = hw
+    ys = np.arange(h) * arr.shape[0] // h
+    xs = np.arange(w) * arr.shape[1] // w
+    return arr[np.ix_(ys, xs)]
+
+====================================================================================================
+B3. patch_pixel_samples
+  from : src/eodino/metrics.py, original lines 101-127
+  why  : replaced by eodino.tiling.patch_labels (one majority label per PATCH instead of one sample per labeled PIXEL). The pixel version made every pixel of a patch share one embedding, so held-out pixels had identical twins in training (leakage).
+----------------------------------------------------------------------------------------------------
+def patch_pixel_samples(
+    tokens, gt: np.ndarray, grid_hw: tuple[int, int],
+    fg: np.ndarray, class_ids: list[int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per labeled-PIXEL ``(embedding, class)`` samples for the linear probe.
+
+    Each labeled pixel takes the embedding of the patch it falls in (the dense
+    linear-probe convention). Working at pixel — not patch — granularity gives
+    enough samples per class for stratified CV (the benchmark GT has classes only
+    tens of pixels large, i.e. ~1 patch at 14 px/patch) and makes the probe OA
+    directly comparable to the unsupervised OA, which is also scored per pixel.
+
+    Returns ``X (M, C)`` float32 and ``y (M,)`` int64 over pixels that are
+    foreground (via their patch), ``gt > 0``, and ``gt in class_ids``. ``tokens``
+    is the ``(Np, C)`` patch embedding tensor; ``fg`` the ``(Np,)`` patch mask.
+    """
+    tok = tokens.detach().cpu().float().numpy()
+    gh, gw = grid_hw
+    Hg, Wg = gt.shape
+    rr = np.arange(Hg) * gh // Hg                       # pixel row -> patch row
+    cc = np.arange(Wg) * gw // Wg                       # pixel col -> patch col
+    pidx = rr[:, None] * gw + cc[None, :]               # (Hg, Wg) patch index/pixel
+    pix_fg = fg.reshape(gh, gw)[rr[:, None], cc[None, :]]
+    keep = pix_fg & (gt > 0) & np.isin(gt, class_ids)
+    if not keep.any():
+        return np.empty((0, tok.shape[1]), np.float32), np.empty((0,), np.int64)
+    return tok[pidx[keep]].astype(np.float32), gt[keep].astype(np.int64)
+
+====================================================================================================
+B4. MetricsAccumulator
+  from : src/eodino/metrics.py, original lines 133-198
+  why  : the per-tile Hungarian OA/AA (add_classification + summary) was optimistic: it matched clusters to classes AFTER seeing the GT. Only the reconstruction-MSE part survives, as MseAccumulator.
+----------------------------------------------------------------------------------------------------
+class MetricsAccumulator:
+    def __init__(self, class_ids: list[int]):
+        self.class_ids = sorted(class_ids)
+        self._idx = {c: i for i, c in enumerate(self.class_ids)}
+        n = len(self.class_ids)
+        self.confusion = np.zeros((n, n), dtype=np.int64)
+        self.n_tiles = 0
+        self._sse = self._sse_aligned = 0.0
+        self._n_mse = 0
+
+    @property
+    def k(self) -> int:
+        return len(self.class_ids)
+
+    def add_classification(self, pred: np.ndarray, gt: np.ndarray, valid: np.ndarray) -> None:
+        """``pred`` cluster map (-1 = none), ``gt`` labels, ``valid`` extra pixel mask.
+
+        All three are ``(H, W)``. Only pixels with ``gt > 0``, a cluster, and
+        ``valid`` are scored. GT values outside ``class_ids`` are ignored.
+        """
+        keep = valid & (pred >= 0) & (gt > 0) & np.isin(gt, self.class_ids)
+        if not keep.any():
+            return
+        lut = np.full(int(gt.max()) + 1, -1, dtype=np.int64)
+        for c, i in self._idx.items():
+            if c < lut.size:
+                lut[c] = i
+        g, p = lut[gt[keep]], pred[keep]
+        cont = np.bincount(g * self.k + p, minlength=self.k * self.k).reshape(self.k, self.k)
+        from scipy.optimize import linear_sum_assignment  # lazy
+        rows, cols = linear_sum_assignment(-cont)       # cluster `cols[i]` -> class `rows[i]`
+        for r, c in zip(rows, cols):
+            self.confusion[:, r] += cont[:, c]
+        # clusters left unmatched (k > n_classes) are wrong by definition: no class column
+        self.n_tiles += 1
+
+    def add_reconstruction(self, recon: np.ndarray, image: np.ndarray, valid: np.ndarray) -> None:
+        """``recon``/``image``: ``(H,W,3)`` uint8; ``valid``: ``(H,W)`` bool."""
+        if not valid.any():
+            return
+        r = recon[valid].astype(np.float64) / 255.0
+        t = image[valid].astype(np.float64) / 255.0
+        self._sse += float(((r - t) ** 2).sum())
+        A = np.concatenate([r, np.ones((len(r), 1))], axis=1)
+        coef, *_ = np.linalg.lstsq(A, t, rcond=None)
+        self._sse_aligned += float(((A @ coef - t) ** 2).sum())
+        self._n_mse += t.size
+
+    def summary(self) -> dict:
+        c = self.confusion
+        support = c.sum(axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cls_acc = np.where(support > 0, np.diag(c) / support, np.nan)
+        total = c.sum()
+        return {
+            "overall_accuracy": float(np.trace(c) / total) if total else float("nan"),
+            "average_accuracy": float(np.nanmean(cls_acc)) if total else float("nan"),
+            "class_ids": self.class_ids,
+            "class_accuracy": [None if np.isnan(a) else float(a) for a in cls_acc],
+            "class_support": support.tolist(),
+            "confusion_matrix": c.tolist(),
+            "mse": self._sse / self._n_mse if self._n_mse else float("nan"),
+            "mse_aligned": self._sse_aligned / self._n_mse if self._n_mse else float("nan"),
+            "n_tiles": self.n_tiles,
+            "n_labeled_pixels": int(total),
+        }
+
+====================================================================================================
+B5. _kfold_probe
+  from : src/eodino/metrics.py, original lines 204-294
+  why  : its fold loop became metrics.evaluate_folds; StratifiedKFold over pixels was replaced by random PATCH folds from eodino.tiling.make_folds.
+----------------------------------------------------------------------------------------------------
+def _kfold_probe(
+    tiles: list[tuple[np.ndarray, np.ndarray]],
+    class_ids: list[int],
+    n_folds: int,
+    seed: int,
+    make_clf,
+    name: str,
+) -> dict:
+    """Pooled k-fold CV of a scikit-learn probe on labeled-pixel samples.
+
+    Shared scaffold behind :func:`kfold_linear_probe` and :func:`kfold_mlp_probe`;
+    only the classifier differs. ``make_clf`` is a zero-arg factory returning a
+    fresh, unfitted estimator per fold (so folds never share fitted state), and
+    ``name`` is written to ``summary["classifier"]`` for the report.
+
+    ``tiles`` is one ``(X, y)`` pair per labeled tile from
+    :func:`patch_pixel_samples`: ``X`` the per-labeled-pixel embeddings ``(M, C)``
+    float, ``y`` their GT class ids ``(M,)`` int. All tiles' samples are POOLED,
+    then ``StratifiedKFold`` folds over pixels so every fold sees every class (the
+    benchmark tiles are spatially contiguous crops with largely disjoint class sets,
+    so holding out whole tiles tests classes the probe never trained on and scores
+    ~0 — pooling fixes that). This trades a mild within-tile spatial leakage for a
+    usable score; it is still a far more honest estimate than the unsupervised
+    Hungarian OA, which sees the GT before labeling.
+
+    Returns a summary dict shaped like :meth:`MetricsAccumulator.summary` (so
+    :func:`save_cv_report` can reuse the figure layout), plus CV fields:
+    ``oa_std``/``aa_std`` and ``per_fold``. The probe emits real class ids, so the
+    confusion matrix rows/cols are classes directly (no cluster matching).
+    """
+    from sklearn.model_selection import StratifiedKFold   # lazy
+    from sklearn.preprocessing import StandardScaler
+
+    class_ids = sorted(class_ids)
+    k = len(class_ids)
+    idx_of = {c: i for i, c in enumerate(class_ids)}
+    n_tiles = len(tiles)
+
+    X = np.concatenate([t[0] for t in tiles])            # (N, C) pooled pixel samples
+    y = np.concatenate([t[1] for t in tiles])            # (N,)
+    # Stratified folds need >= n_folds samples of each present class; clamp folds to
+    # the smallest class count so every fold can hold out one of each.
+    present = np.array([c for c in class_ids if (y == c).any()])
+    min_count = int(min((y == c).sum() for c in present)) if present.size else 0
+    if present.size < 2 or min_count < 2:
+        raise ValueError(f"need >= 2 classes with >= 2 labeled patches each; "
+                         f"got {present.size} classes, rarest has {min_count}")
+    n_folds = max(2, min(n_folds, min_count))
+
+    confusion = np.zeros((k, k), dtype=np.int64)
+    per_fold, oas, aas = [], [], []
+    skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
+    for tr_idx, te_idx in skf.split(X, y):
+        scaler = StandardScaler().fit(X[tr_idx])
+        clf = make_clf()
+        clf.fit(scaler.transform(X[tr_idx]), y[tr_idx])
+        pred = clf.predict(scaler.transform(X[te_idx]))
+
+        g = np.array([idx_of[int(c)] for c in y[te_idx]])
+        p = np.array([idx_of[int(c)] for c in pred])
+        cm = np.bincount(g * k + p, minlength=k * k).reshape(k, k)
+        confusion += cm
+
+        support = cm.sum(axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cls_acc = np.where(support > 0, np.diag(cm) / support, np.nan)
+        total = cm.sum()
+        oa = float(np.trace(cm) / total) if total else float("nan")
+        aa = float(np.nanmean(cls_acc)) if total else float("nan")
+        oas.append(oa)
+        aas.append(aa)
+        per_fold.append({"oa": oa, "aa": aa, "n_test_px": int(total)})
+
+    support = confusion.sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cls_acc = np.where(support > 0, np.diag(confusion) / support, np.nan)
+    return {
+        "overall_accuracy": float(np.mean(oas)),
+        "average_accuracy": float(np.nanmean(aas)),
+        "oa_std": float(np.std(oas)),
+        "aa_std": float(np.nanstd(aas)),
+        "per_fold": per_fold,
+        "class_ids": class_ids,
+        "class_accuracy": [None if np.isnan(a) else float(a) for a in cls_acc],
+        "class_support": support.tolist(),
+        "confusion_matrix": confusion.tolist(),
+        "n_folds": n_folds,
+        "n_tiles": n_tiles,
+        "n_labeled_pixels": int(confusion.sum()),
+        "classifier": name,
+    }
+
+====================================================================================================
+B6. kfold_linear_probe
+  from : src/eodino/metrics.py, original lines 297-314
+  why  : now `--head logreg` via metrics.build_head. NOTE: the old --head `linear` was this LogisticRegression probe; the name `kmeans` now means the unsupervised KMeans head.
+----------------------------------------------------------------------------------------------------
+def kfold_linear_probe(
+    tiles: list[tuple[np.ndarray, np.ndarray]],
+    class_ids: list[int],
+    n_folds: int = 10,
+    seed: int = 0,
+) -> dict:
+    """Pooled k-fold CV of a LogisticRegression linear probe on labeled pixels.
+
+    Thin wrapper over :func:`_kfold_probe`; see it for the pooling/fold rationale
+    and the returned summary shape.
+    """
+    from sklearn.linear_model import LogisticRegression   # lazy
+
+    return _kfold_probe(
+        tiles, class_ids, n_folds, seed,
+        make_clf=lambda: LogisticRegression(max_iter=1000),
+        name="logreg",
+    )
+
+====================================================================================================
+B7. kfold_mlp_probe
+  from : src/eodino/metrics.py, original lines 317-344
+  why  : now `--head mlp` via metrics.build_head.
+----------------------------------------------------------------------------------------------------
+def kfold_mlp_probe(
+    tiles: list[tuple[np.ndarray, np.ndarray]],
+    class_ids: list[int],
+    n_folds: int = 3,
+    seed: int = 0,
+    hidden: tuple[int, ...] = (512, 128),
+) -> dict:
+    """Pooled k-fold CV of a small MLP probe on labeled pixels.
+
+    A basic multi-layer perceptron from the DINOv2 embeddings down to the class
+    count: ``hidden`` gives the hidden-layer widths and scikit-learn's
+    ``MLPClassifier`` adds the final softmax output layer over ``class_ids``. The
+    default ``(512, 128)`` is two hidden layers, i.e. a 3-layer MLP counting the
+    softmax output. Inputs are standardized per fold (an MLP needs scaled features).
+
+    Thin wrapper over :func:`_kfold_probe`; see it for the pooling/fold rationale
+    and the returned summary shape. ``seed`` fixes both the fold split and the
+    network's weight init.
+    """
+    from sklearn.neural_network import MLPClassifier      # lazy
+
+    hidden = tuple(hidden)
+    return _kfold_probe(
+        tiles, class_ids, n_folds, seed,
+        make_clf=lambda: MLPClassifier(
+            hidden_layer_sizes=hidden, max_iter=1000, random_state=seed),
+        name="mlp",
+    )
+
+====================================================================================================
+B8. save_report (old: Hungarian layout)
+  from : src/eodino/metrics.py, original lines 356-441
+  why  : merged with save_cv_report into one save_report that handles a single split and k-fold CV.
+----------------------------------------------------------------------------------------------------
+def save_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
+    """Write ``metrics.png`` (standalone figure) and ``metrics.json`` into ``out_dir``."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LinearSegmentedColormap
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "metrics.json").write_text(json.dumps(summary, indent=2))
+
+    ids = summary["class_ids"]
+    n = len(ids)
+    conf = np.array(summary["confusion_matrix"], dtype=float)
+    rowsum = conf.sum(axis=1, keepdims=True)
+    norm = np.divide(conf, rowsum, out=np.zeros_like(conf), where=rowsum > 0)
+    acc = np.array([np.nan if a is None else a for a in summary["class_accuracy"]])
+    labels = [str(i) for i in ids]
+
+    fig = plt.figure(figsize=(13, 6.6), facecolor=_SURFACE)
+    gs = fig.add_gridspec(2, 2, height_ratios=[0.16, 1], width_ratios=[1.15, 1],
+                          left=0.06, right=0.97, top=0.93, bottom=0.10, hspace=0.30, wspace=0.28)
+    fig.suptitle(title or "Segmentation metrics", x=0.06, y=0.985, ha="left",
+                 fontsize=13, color=_INK, fontweight="bold")
+
+    # headline figures -------------------------------------------------------
+    ax = fig.add_subplot(gs[0, :])
+    ax.axis("off")
+    kpis = [
+        ("Overall accuracy", f"{summary['overall_accuracy']:.1%}"),
+        ("Average class accuracy", f"{summary['average_accuracy']:.1%}"),
+        ("Feature-recon MSE", f"{summary['mse']:.4f}"),
+        ("MSE (affine-aligned)", f"{summary['mse_aligned']:.4f}"),
+        ("Scored", f"{summary['n_labeled_pixels']:,} px / {summary['n_tiles']} tiles"),
+    ]
+    for j, (name, val) in enumerate(kpis):
+        x = j / len(kpis)
+        ax.text(x, 0.95, val, transform=ax.transAxes, fontsize=16, color=_INK,
+                fontweight="bold", va="top")
+        ax.text(x, 0.20, name, transform=ax.transAxes, fontsize=9.5, color=_INK2, va="top")
+
+    # confusion matrix (row-normalized colour; counts in the JSON) -------------
+    ax = fig.add_subplot(gs[1, 0], facecolor=_SURFACE)
+    cmap = LinearSegmentedColormap.from_list("seq_blue", _SEQ)
+    ax.imshow(norm, cmap=cmap, vmin=0, vmax=1, aspect="equal")
+    ax.set_xticks(range(n), labels)
+    ax.set_yticks(range(n), labels)
+    ax.set_xlabel("Predicted class (Hungarian-matched cluster)", color=_INK2, fontsize=9.5)
+    ax.set_ylabel("True class", color=_INK2, fontsize=9.5)
+    ax.set_title("Confusion matrix (share of each true class)", loc="left",
+                 color=_INK, fontsize=11)
+    ax.tick_params(colors=_INK2, length=0, labelsize=8.5)
+    for s in ax.spines.values():
+        s.set_visible(False)
+    if n <= 12:
+        for i in range(n):
+            for j in range(n):
+                if norm[i, j] >= 0.005:
+                    ax.text(j, i, f"{norm[i, j]:.0%}", ha="center", va="center", fontsize=8,
+                            color="white" if norm[i, j] > 0.5 else _INK)
+
+    # per-class accuracy --------------------------------------------------------
+    ax = fig.add_subplot(gs[1, 1], facecolor=_SURFACE)
+    y = np.arange(n)
+    ax.barh(y, np.nan_to_num(acc), height=0.6, color=_BLUE)
+    ax.set_yticks(y, [f"{l}  (n={s:,})" for l, s in zip(labels, summary["class_support"])])
+    ax.invert_yaxis()
+    ax.set_xlim(0, 1.12)
+    ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0], ["0%", "25%", "50%", "75%", "100%"])
+    ax.axvline(summary["overall_accuracy"], color=_INK2, lw=1, ls=(0, (4, 3)))
+    ax.text(summary["overall_accuracy"], -0.75, "overall", color=_INK2, fontsize=8,
+            ha="center", va="bottom")
+    ax.set_title("Class accuracy (recall)", loc="left", color=_INK, fontsize=11)
+    ax.tick_params(colors=_INK2, length=0, labelsize=8.5)
+    ax.grid(axis="x", color=_GRID, lw=0.8)
+    ax.set_axisbelow(True)
+    for s in ax.spines.values():
+        s.set_visible(False)
+    for yi, a in zip(y, acc):
+        ax.text((0 if np.isnan(a) else a) + 0.015, yi, "no samples" if np.isnan(a) else f"{a:.0%}",
+                va="center", fontsize=8.5, color=_INK2)
+
+    path = out / "metrics.png"
+    fig.savefig(path, dpi=160, facecolor=_SURFACE)
+    plt.close(fig)
+    return path
+
+====================================================================================================
+B9. save_cv_report
+  from : src/eodino/metrics.py, original lines 444-535
+  why  : about 85% duplicate of save_report; merged. Also had a stale 'per-tile, held out' label, an unused `folds` variable and a 'Linear-probe' default title shown for the MLP head.
+----------------------------------------------------------------------------------------------------
+def save_cv_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
+    """Write ``cv_metrics.json`` + ``cv_metrics.png`` for the k-fold probe summary.
+
+    Reuses the :func:`save_report` palette and the confusion-matrix / per-class-bar
+    layout, with the KPI row carrying mean±std OA/AA and a per-fold OA strip in
+    place of the reconstruction-MSE figures (the probe has no reconstruction).
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LinearSegmentedColormap
+
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "cv_metrics.json").write_text(json.dumps(summary, indent=2))
+
+    ids = summary["class_ids"]
+    n = len(ids)
+    conf = np.array(summary["confusion_matrix"], dtype=float)
+    rowsum = conf.sum(axis=1, keepdims=True)
+    norm = np.divide(conf, rowsum, out=np.zeros_like(conf), where=rowsum > 0)
+    acc = np.array([np.nan if a is None else a for a in summary["class_accuracy"]])
+    labels = [str(i) for i in ids]
+
+    fig = plt.figure(figsize=(13, 6.6), facecolor=_SURFACE)
+    gs = fig.add_gridspec(2, 2, height_ratios=[0.16, 1], width_ratios=[1.15, 1],
+                          left=0.06, right=0.97, top=0.93, bottom=0.10, hspace=0.30, wspace=0.28)
+    fig.suptitle(title or "Linear-probe k-fold CV", x=0.06, y=0.985, ha="left",
+                 fontsize=13, color=_INK, fontweight="bold")
+
+    # headline figures -------------------------------------------------------
+    ax = fig.add_subplot(gs[0, :])
+    ax.axis("off")
+    folds = summary["per_fold"]
+    kpis = [
+        ("Overall accuracy", f"{summary['overall_accuracy']:.1%} ± {summary['oa_std']:.1%}"),
+        ("Average class accuracy", f"{summary['average_accuracy']:.1%} ± {summary['aa_std']:.1%}"),
+        ("Folds", f"{summary['n_folds']} (per-tile, held out)"),
+        ("Classifier", summary.get("classifier", "logreg")),
+        ("Scored", f"{summary['n_labeled_pixels']:,} px / {summary['n_tiles']} tiles"),
+    ]
+    for j, (name, val) in enumerate(kpis):
+        x = j / len(kpis)
+        ax.text(x, 0.95, val, transform=ax.transAxes, fontsize=15, color=_INK,
+                fontweight="bold", va="top")
+        ax.text(x, 0.20, name, transform=ax.transAxes, fontsize=9.5, color=_INK2, va="top")
+
+    # confusion matrix (row-normalized colour; counts in the JSON) -------------
+    ax = fig.add_subplot(gs[1, 0], facecolor=_SURFACE)
+    cmap = LinearSegmentedColormap.from_list("seq_blue", _SEQ)
+    ax.imshow(norm, cmap=cmap, vmin=0, vmax=1, aspect="equal")
+    ax.set_xticks(range(n), labels)
+    ax.set_yticks(range(n), labels)
+    ax.set_xlabel("Predicted class (probe)", color=_INK2, fontsize=9.5)
+    ax.set_ylabel("True class", color=_INK2, fontsize=9.5)
+    ax.set_title("Confusion matrix (share of each true class)", loc="left",
+                 color=_INK, fontsize=11)
+    ax.tick_params(colors=_INK2, length=0, labelsize=8.5)
+    for s in ax.spines.values():
+        s.set_visible(False)
+    if n <= 12:
+        for i in range(n):
+            for j in range(n):
+                if norm[i, j] >= 0.005:
+                    ax.text(j, i, f"{norm[i, j]:.0%}", ha="center", va="center", fontsize=8,
+                            color="white" if norm[i, j] > 0.5 else _INK)
+
+    # per-class accuracy --------------------------------------------------------
+    ax = fig.add_subplot(gs[1, 1], facecolor=_SURFACE)
+    y = np.arange(n)
+    ax.barh(y, np.nan_to_num(acc), height=0.6, color=_BLUE)
+    ax.set_yticks(y, [f"{l}  (n={s:,})" for l, s in zip(labels, summary["class_support"])])
+    ax.invert_yaxis()
+    ax.set_xlim(0, 1.12)
+    ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0], ["0%", "25%", "50%", "75%", "100%"])
+    ax.axvline(summary["overall_accuracy"], color=_INK2, lw=1, ls=(0, (4, 3)))
+    ax.text(summary["overall_accuracy"], -0.75, "overall", color=_INK2, fontsize=8,
+            ha="center", va="bottom")
+    ax.set_title("Class accuracy (recall, pooled over folds)", loc="left", color=_INK, fontsize=11)
+    ax.tick_params(colors=_INK2, length=0, labelsize=8.5)
+    ax.grid(axis="x", color=_GRID, lw=0.8)
+    ax.set_axisbelow(True)
+    for s in ax.spines.values():
+        s.set_visible(False)
+    for yi, a in zip(y, acc):
+        ax.text((0 if np.isnan(a) else a) + 0.015, yi, "no samples" if np.isnan(a) else f"{a:.0%}",
+                va="center", fontsize=8.5, color=_INK2)
+
+    path = out / "cv_metrics.png"
+    fig.savefig(path, dpi=160, facecolor=_SURFACE)
+    plt.close(fig)
+    return path
+
+####################################################################################################
+# C. src/eodino/dataset.py
+####################################################################################################
+
+====================================================================================================
+C1. split
+  from : src/eodino/dataset.py, original lines 116-127
+  why  : dead code: no caller (pretrain_ssl.make_subset re-implemented random subsetting).
+----------------------------------------------------------------------------------------------------
+def split(dataset: PCATileDataset, fraction: float, seed: int = 0):
+    """Deterministically carve a ``fraction`` subset (for SSL pretraining).
+
+    Returns ``(subset, remainder)`` as ``torch.utils.data.Subset`` views.
+    """
+    from torch.utils.data import Subset  # lazy
+
+    n = len(dataset)
+    g = torch.Generator().manual_seed(seed)
+    perm = torch.randperm(n, generator=g).tolist()
+    k = int(round(fraction * n))
+    return Subset(dataset, perm[:k]), Subset(dataset, perm[k:])
+
+====================================================================================================
+C2. default_transform (resized every image to a square)
+  from : src/eodino/dataset.py, original lines 63-73
+  why  : images now reach DINOv2 at native size; a plain-torch transform with no Resize (and no torchvision) replaced it.
+----------------------------------------------------------------------------------------------------
+def default_transform(image_size: int = 518):
+    """Resize -> [0,1] -> ImageNet-normalize. ``image_size`` must be /14."""
+    if image_size % 14 != 0:
+        raise ValueError(f"image_size must be divisible by 14, got {image_size}")
+    import torchvision.transforms as T  # lazy
+
+    return T.Compose([
+        T.ToTensor(),                                  # HWC uint8 -> CHW float [0,1]
+        T.Resize((image_size, image_size), antialias=True),
+        T.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+    ])
+
+====================================================================================================
+C3. PCATileDataset (old: image_size + aws_cfg)
+  from : src/eodino/dataset.py, original lines 76-113
+  why  : no --image-size any more (native size, cropped to a patch multiple); the aws_cfg argument was never passed by any caller; the image is now returned in meta so infer.py no longer reads each file twice.
+----------------------------------------------------------------------------------------------------
+class PCATileDataset(Dataset):
+    """Pre-tiled PCA tiles from a local dir, optionally synced from ARL S3.
+
+    Parameters
+    ----------
+    root        : local dir the tiles live in (or are synced into).
+    s3_prefix   : ARL prefix to mirror if ``root`` has no tiles yet. Defaults to
+                  the configured PCA source (``EODINO_PCA_PREFIX``); pass ``False``
+                  to disable syncing and require tiles already on disk.
+    image_size  : square /14 side fed to DINOv2 (default 518).
+    transform   : override the default preprocessing.
+    """
+
+    def __init__(
+        self,
+        root: str | Path = "data/pca_tiles",
+        s3_prefix: Optional[str | bool] = None,
+        image_size: int = 518,
+        transform: Optional[Callable] = None,
+        aws_cfg: Optional[aws.AwsConfig] = None,
+    ):
+        self.root = Path(root)
+        if s3_prefix is not False and not find_tiles(self.root):
+            prefix = s3_prefix if isinstance(s3_prefix, str) else pca_dataset.source_uri(aws_cfg)
+            aws.sync_prefix(prefix, self.root, aws_cfg)
+        self.paths = find_tiles(self.root)
+        if not self.paths:
+            raise FileNotFoundError(f"no tiles ({', '.join(TILE_EXTS)}) under {self.root}")
+        self.transform = transform or default_transform(image_size)
+
+    def __len__(self) -> int:
+        return len(self.paths)
+
+    def __getitem__(self, i: int):
+        path = self.paths[i]
+        arr = load_tile(path)                    # (H, W, 3) uint8
+        tensor = self.transform(arr)             # (3, S, S) float
+        return tensor, {"path": str(path), "name": path.stem}
+
+####################################################################################################
+# D. src/eodino/backbone.py
+####################################################################################################
+
+====================================================================================================
+D1. EMB_DIM and `import os`
+  from : src/eodino/backbone.py, original lines 15-32
+  why  : EMB_DIM was never used (only mentioned in a docstring); `import os` was unused.
+----------------------------------------------------------------------------------------------------
+import os
+import re
+from pathlib import Path
+from typing import Optional
+
+import torch
+
+# Path to the vendored DINOv2 submodule (…/projects/dinov2/external/dinov2).
+_HERE = Path(__file__).resolve()
+SUBMODULE = _HERE.parents[2] / "external" / "dinov2"
+
+# CLS/patch embedding width per ViT size.
+EMB_DIM = {
+    "dinov2_vits14": 384,
+    "dinov2_vitb14": 768,
+    "dinov2_vitl14": 1024,
+    "dinov2_vitg14": 1536,
+}
+
+====================================================================================================
+D2. load_backbone (old: pretrained + source + checkpoint)
+  from : src/eodino/backbone.py, original lines 39-101
+  why  : `pretrained` and `source` were redundant with `checkpoint`: no checkpoint = Meta's hub weights, a checkpoint = local weights.
+----------------------------------------------------------------------------------------------------
+def load_backbone(
+    name: str = "dinov2_vitl14",
+    pretrained: bool = True,
+    source: str = "hub",
+    checkpoint: Optional[str | Path] = None,
+    device: Optional[torch.device] = None,
+    patch_size: int = 14,
+) -> torch.nn.Module:
+    """Load a DINOv2 ViT in eval mode.
+
+    Parameters
+    ----------
+    name       : one of ``EMB_DIM`` keys (default ViT-L/14).
+    pretrained : fetch official weights (Variant 1). Ignored when ``checkpoint`` set.
+    source     : ``"hub"`` downloads official weights; ``"local"`` builds the
+                 architecture from the vendored submodule (no download).
+    checkpoint : path to a local state_dict (Variant 2 — continued-SSL weights).
+    patch_size : patch-embedding size for the ViT. The name (e.g. ``vitl14``) fixes
+                 the arch *width/depth*; ``patch_size`` is a separate constructor
+                 kwarg, so it can differ from the ``14`` in the name. Only 14 has
+                 official pretrained weights, so ``source="hub", pretrained=True``
+                 with ``patch_size != 14`` will fail on the strict weight load —
+                 pass a matching local ``checkpoint`` for other patch sizes.
+    """
+    device = device or device_auto()
+
+    if source == "local" or checkpoint is not None:
+        model = torch.hub.load(
+            str(SUBMODULE), name, source="local", pretrained=False, patch_size=patch_size)
+    else:
+        model = torch.hub.load(
+            "facebookresearch/dinov2", name, pretrained=pretrained, patch_size=patch_size)
+
+    if checkpoint is not None:
+        # weights_only=False: DINOv2 training checkpoints embed numpy scalars
+        # (iteration, etc.); these are our own artifacts, so it's safe.
+        state = torch.load(str(checkpoint), map_location="cpu", weights_only=False)
+        state = state.get("model", state.get("teacher", state))  # tolerate wrappers
+        state = _extract_backbone(state)
+        state = _flatten_block_chunks(state)
+        # If the checkpoint's patch_embed kernel differs from the model's patch
+        # size (e.g. loading patch14 weights into a patch7 model), resample it so
+        # load_state_dict doesn't error on the conv-weight shape mismatch.
+        if "patch_embed.proj.weight" in state and hasattr(model, "patch_embed"):
+            want_k = model.patch_embed.proj.weight.shape[-1]
+            if state["patch_embed.proj.weight"].shape[-1] != want_k:
+                state["patch_embed.proj.weight"] = _interp_patch_embed(
+                    state["patch_embed.proj.weight"], want_k)
+        # A continued-SSL checkpoint may store pos_embed at the SSL crop grid
+        # (e.g. 224px -> 257 tokens) while inference builds the model at a larger
+        # image size (518px -> 1370 tokens). The ViT interpolates pos_embed at
+        # forward anyway, but load_state_dict still errors on the shape mismatch,
+        # so interpolate it to the model's grid here.
+        if "pos_embed" in state and hasattr(model, "pos_embed"):
+            want = model.pos_embed.shape[1]
+            if state["pos_embed"].shape[1] != want:
+                state["pos_embed"] = _interp_pos_embed(state["pos_embed"], want)
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        if missing or unexpected:
+            print(f"[backbone] loaded {checkpoint} "
+                  f"(missing={len(missing)}, unexpected={len(unexpected)})")
+
+    return model.to(device).eval()
+
+====================================================================================================
+D3. patch_features (old: no fp16)
+  from : src/eodino/backbone.py, original lines 171-181
+  why  : now runs in float16 on a GPU so a whole scene (up to ~7,000 patches) fits in memory.
+----------------------------------------------------------------------------------------------------
+@torch.no_grad()
+def patch_features(model: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Dense patch tokens for a batch of images.
+
+    ``x`` is ``(B, 3, H, W)`` with H, W divisible by the model's patch size.
+    Returns ``(B, Np, C)`` patch embeddings (CLS excluded) via
+    ``get_intermediate_layers``.
+    """
+    x = x.to(next(model.parameters()).device)
+    feats = model.get_intermediate_layers(x, n=1, reshape=False)[0]
+    return feats  # (B, Np, C)
+
+====================================================================================================
+D4. _interp_pos_embed
+  from : src/eodino/backbone.py, original lines 137-154
+  why  : renamed interp_pos_embed (public) so scripts/pretrain_ssl.py shares it instead of keeping its own copy.
+----------------------------------------------------------------------------------------------------
+def _interp_pos_embed(pos: torch.Tensor, want_tokens: int) -> torch.Tensor:
+    """Resize a ViT ``pos_embed`` (1, 1+g0**2, C) to have ``want_tokens`` tokens.
+
+    Keeps the leading CLS token and bicubically resamples the square patch grid.
+    """
+    import math
+
+    cls, patch = pos[:, :1], pos[:, 1:]
+    g0 = int(round(math.sqrt(patch.shape[1])))
+    g1 = int(round(math.sqrt(want_tokens - 1)))
+    if g0 * g0 != patch.shape[1] or g1 * g1 != want_tokens - 1 or g0 == g1:
+        return pos
+    c = patch.shape[-1]
+    grid = patch.reshape(1, g0, g0, c).permute(0, 3, 1, 2).float()
+    grid = torch.nn.functional.interpolate(
+        grid, size=(g1, g1), mode="bicubic", align_corners=False)
+    grid = grid.permute(0, 2, 3, 1).reshape(1, g1 * g1, c).to(pos.dtype)
+    return torch.cat([cls, grid], dim=1)
+
+====================================================================================================
+D5. _interp_patch_embed
+  from : src/eodino/backbone.py, original lines 157-168
+  why  : renamed interp_patch_embed (public), shared with scripts/pretrain_ssl.py.
+----------------------------------------------------------------------------------------------------
+def _interp_patch_embed(w: torch.Tensor, new_patch: int) -> torch.Tensor:
+    """Resize a patch_embed conv weight ``(C, 3, k, k)`` to ``(C, 3, new, new)``.
+
+    Bicubically resamples the spatial kernel so official patch14 weights can warm-
+    start a model built with a different patch size. A no-op when ``k == new``.
+    """
+    k = w.shape[-1]
+    if k == new_patch:
+        return w
+    resized = torch.nn.functional.interpolate(
+        w.float(), size=(new_patch, new_patch), mode="bicubic", align_corners=False)
+    return resized.to(w.dtype)
+
+####################################################################################################
+# E. src/eodino/feature_pca.py
+####################################################################################################
+
+====================================================================================================
+E1. cluster_labels
+  from : src/eodino/feature_pca.py, original lines 146-157
+  why  : only fed the per-tile Hungarian scoring, which is gone. (The module docstring was also rewritten: it said 'no labels / qualitative' and described road_mask as the primary deliverable.)
+----------------------------------------------------------------------------------------------------
+def cluster_labels(
+    tokens: torch.Tensor,
+    grid_hw: tuple[int, int],
+    k: int,
+    fg: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Raw KMeans(``k``) labels as a ``(gh, gw)`` int map; background is ``-1``.
+
+    Same clustering (and ``random_state``) as :func:`road_mask` /
+    :func:`cluster_colormap`, exposed for quantitative scoring.
+    """
+    return _cluster(tokens, k, fg).reshape(grid_hw)
+
+####################################################################################################
+# F. src/eodino/aws.py
+####################################################################################################
+
+====================================================================================================
+F1. upload (built a new S3 client for every file)
+  from : src/eodino/aws.py, original lines 90-93
+  why  : now accepts a shared `client`.
+----------------------------------------------------------------------------------------------------
+def upload(local_path: str | os.PathLike, s3_uri: str, cfg: Optional[AwsConfig] = None) -> None:
+    """Upload a local file to ``s3://bucket/key``."""
+    bucket, key = _split_s3_uri(s3_uri)
+    s3(cfg).upload_file(str(local_path), bucket, key)
+
+====================================================================================================
+F2. upload_dir (old)
+  from : src/eodino/aws.py, original lines 131-152
+  why  : built one boto3 session + client PER FILE, and push_results.py globbed the folder a second time to count files. Now one client, a shared files_to_push(), and an `exclude` option.
+----------------------------------------------------------------------------------------------------
+def upload_dir(
+    local_dir: str | os.PathLike,
+    s3_prefix_uri: str,
+    cfg: Optional[AwsConfig] = None,
+    pattern: str = "*",
+) -> int:
+    """Upload every file under ``local_dir`` to ``s3_prefix_uri`` (recursive).
+
+    Preserves the tree beneath ``local_dir`` as the key suffix. Returns the count
+    uploaded. Used to push inference results (``outputs/``) back to the workspace
+    prefix so they survive EC2 teardown.
+    """
+    root = Path(local_dir)
+    base = s3_prefix_uri.rstrip("/")
+    n = 0
+    for path in sorted(root.rglob(pattern)):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        upload(path, f"{base}/{rel}", cfg)
+        n += 1
+    return n
+
+####################################################################################################
+# G. scripts/infer.py
+####################################################################################################
+
+====================================================================================================
+G1. module docstring (old)
+  from : scripts/infer.py, original lines 1-19
+  why  : said 'qualitative road/not-road panels' and showed `--source hub|local` commands.
+----------------------------------------------------------------------------------------------------
+"""
+Inference + qualitative road/not-road panels (both variants).
+
+Runs one DINOv2 backbone over the PCA-tile dataset and writes, per tile, a
+side-by-side panel: [input | feature-PCA overlay | road mask].
+
+Variant 1 (off-the-shelf):
+  conda run -n dinov2 python scripts/infer.py \
+      --data data/pca_tiles --model dinov2_vitl14 --source hub \
+      --out outputs/offtheshelf
+
+Variant 2 (continued-SSL weights):
+  conda run -n dinov2 python scripts/infer.py \
+      --data data/pca_tiles --model dinov2_vitl14 --source local \
+      --checkpoint checkpoints/ssl_vitl14/last.pth \
+      --out outputs/ssl
+
+Point --data at a local tile dir, or pass --s3-prefix to sync from ARL first.
+"""
+
+====================================================================================================
+G2. imports (unused torch) 
+  from : scripts/infer.py, original lines 20-29
+  why  : `import torch` was unused.
+----------------------------------------------------------------------------------------------------
+import argparse
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from eodino import aws, backbone, dataset, feature_pca, metrics  # noqa: E402
+
+====================================================================================================
+G3. parse_args (old)
+  from : scripts/infer.py, original lines 32-75
+  why  : removed --source (use --checkpoint), --image-size (native size now), --k-folds and --cv-seed (replaced by --split and --seed); --head's default 'linear' became 'mlp' and the LogisticRegression choice was renamed 'logreg' (the name 'kmeans' now means the KMeans head).
+----------------------------------------------------------------------------------------------------
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--data", default="data/pca_tiles", help="local PCA-tile dir")
+    p.add_argument("--s3-prefix", default=None, help="ARL prefix to sync if --data empty")
+    p.add_argument("--model", default="dinov2_vitl14")
+    p.add_argument("--source", choices=["hub", "local"], default="hub")
+    p.add_argument("--checkpoint", default=None, help="local SSL weights (Variant 2)")
+    p.add_argument("--patch-size", type=int, default=14, choices=[1, 2, 7, 14],
+                   help="ViT patch-embedding size. Only 14 has official pretrained "
+                        "weights; other sizes need a matching local --checkpoint "
+                        "(--source local). --image-size must be divisible by this.")
+    p.add_argument("--image-size", type=int, default=518,
+                   help="divisible by --patch-size")
+    p.add_argument("--out", default="outputs/infer")
+    p.add_argument("--limit", type=int, default=0, help="cap tiles (0 = all)")
+    p.add_argument("--kmeans-k", type=int, default=2,
+                   help="number of KMeans clusters over patch embeddings")
+    p.add_argument("--bg-threshold", type=int, default=0,
+                   help="patches whose pixels are all <= this are background "
+                        "(the AVIRIS all-zero borders) and are ignored")
+    p.add_argument("--road-cluster", type=int, default=None,
+                   help="force which cluster (0..k-1) is 'road' -> binary mask. "
+                        "Default: k=2 uses the minority cluster; k>2 shows all "
+                        "clusters colorized so you can pick the road index.")
+    p.add_argument("--labels", default=None,
+                   help="GT label raster(s) -> writes <out>/metrics.png + metrics.json. "
+                        "A local file (one whole-scene GT), a local dir (files named "
+                        "<tile-name>.<ext>), or an s3:// file/prefix. 0 = unlabeled.")
+    p.add_argument("--label-key", default=None,
+                   help="variable name inside a .mat/.npz label file (auto if unambiguous)")
+    p.add_argument("--k-folds", type=int, default=0,
+                   help="k-fold CV of a supervised Logistic Regression linear probe on "
+                        "the labeled patches (needs --labels); writes <out>/cv_metrics.png "
+                        "+ cv_metrics.json. 0 = off (default).")
+    p.add_argument("--cv-seed", type=int, default=0,
+                   help="shuffle seed for the k-fold tile split")
+    p.add_argument("--head", choices=["linear", "mlp"], default="linear",
+                   help="supervised probe head for the k-fold CV: 'linear' = "
+                        "LogisticRegression (default); 'mlp' = a small MLP from the "
+                        "embeddings down to the class count (softmax output).")
+    p.add_argument("--mlp-hidden", default="512,128",
+                   help="comma-separated hidden-layer widths for --head mlp "
+                        "(default '512,128' -> a 3-layer MLP incl. the softmax output)")
+    return p.parse_args()
+
+====================================================================================================
+G4. resolve_labels
+  from : scripts/infer.py, original lines 78-85
+  why  : moved to eodino.aws.resolve_labels (cloud I/O belongs in aws.py).
+----------------------------------------------------------------------------------------------------
+def resolve_labels(spec: str) -> Path:
+    """Local path for ``--labels``, syncing from S3 first when given an s3:// URI."""
+    if not spec.startswith("s3://"):
+        return Path(spec)
+    dest = Path("data/hs_labels")
+    if spec.endswith("/"):
+        return aws.sync_prefix(spec, dest)        # needs s3:ListBucket
+    return aws.download(spec, dest / Path(spec).name)
+
+====================================================================================================
+G5. main (old: Hungarian path + pixel-pooled CV)
+  from : scripts/infer.py, original lines 88-184
+  why  : the loop read each file twice (ds[i] and load_tile), ran KMeans twice per tile (panel + scoring), built `title` twice, kept an unused `gt_files` temporary and checked --k-folds/--labels only AFTER loading the model. Scoring now happens once, after all patches are embedded.
+----------------------------------------------------------------------------------------------------
+def main():
+    args = parse_args() # Load the args
+    if args.road_cluster is not None and not (0 <= args.road_cluster < args.kmeans_k):
+        raise SystemExit(
+            f"--road-cluster must be in [0, {args.kmeans_k - 1}] for k={args.kmeans_k}")
+    if args.image_size % args.patch_size != 0:
+        raise SystemExit(
+            f"--image-size {args.image_size} must be divisible by "
+            f"--patch-size {args.patch_size}")
+    ds = dataset.PCATileDataset( # Grab the PCA Data from S3 by default, can specify local
+        args.data, s3_prefix=args.s3_prefix, image_size=args.image_size
+    )
+    model = backbone.load_backbone( # Load the model, defaults to Dinov2
+        args.model, pretrained=args.source == "hub",
+        source=args.source, checkpoint=args.checkpoint, patch_size=args.patch_size,
+    )
+    gh, gw = backbone.grid_shape((args.image_size, args.image_size), patch=args.patch_size)
+    out_dir = Path(args.out) # Find output dir
+    n = len(ds) if args.limit <= 0 else min(args.limit, len(ds))
+    print(f"Running {args.model} over {n} tiles -> {out_dir}") # Would be helpful to see :(
+    # Begin to define with embedding outputs
+    if args.k_folds and not args.labels:
+        raise SystemExit("--k-folds needs --labels (the probe trains on the GT rasters)")
+    acc, gt_files, gt_cache = None, {}, {}
+    cv_tiles = [] if args.k_folds else None # Do we need CV?
+    if args.labels:
+        gt_files = metrics.find_label_files(resolve_labels(args.labels))
+        if not gt_files:
+            raise SystemExit(f"no label files found for --labels {args.labels}")
+        gt_cache = {k: metrics.load_labels(f, args.label_key) for k, f in gt_files.items()}
+        class_ids = sorted({int(c) for g in gt_cache.values() for c in np.unique(g) if c > 0})
+        if len(class_ids) < 2:
+            raise SystemExit(f"need >= 2 labeled classes, found {class_ids}")
+        acc = metrics.MetricsAccumulator(class_ids)
+        print(f"Metrics on: {len(class_ids)} classes {class_ids}, KMeans k={len(class_ids)}")
+
+    for i in range(n):
+        tensor, meta = ds[i]
+        tokens = backbone.patch_features(model, tensor.unsqueeze(0))[0]  # (Np, C)
+        image = dataset.load_tile(meta["path"])                          # (H,W,3) uint8
+        fg = feature_pca.foreground_patch_mask(image, (gh, gw), thresh=args.bg_threshold)
+        comps = feature_pca.feature_pca(tokens, n=3, fg=fg)
+        overlay = feature_pca.to_overlay(comps, (gh, gw), image, fg=fg)
+        if args.road_cluster is None and args.kmeans_k > 2:
+            mask = feature_pca.cluster_colormap(tokens, (gh, gw), k=args.kmeans_k, fg=fg)
+        else:
+            mask = feature_pca.road_mask(tokens, (gh, gw), road_cluster=args.road_cluster,
+                                         k=args.kmeans_k, fg=fg)
+        feature_pca.save_panel(image, overlay, mask, out_dir / f"{meta['name']}.png")
+
+        if acc is not None:
+            hw = image.shape[:2]
+            valid = image.max(axis=-1) > args.bg_threshold               # real-data pixels
+            recon = feature_pca.to_overlay(comps, (gh, gw), image, alpha=1.0, fg=fg)
+            acc.add_reconstruction(recon, image, valid)
+            gt = gt_cache.get(meta["name"], gt_cache.get("*"))
+            if gt is None:
+                print(f"  [warn] no label file for tile {meta['name']}; skipped in accuracy")
+            else:
+                clusters = feature_pca.cluster_labels(tokens, (gh, gw), k=acc.k, fg=fg)
+                acc.add_classification(metrics.resize_nearest(clusters, hw),
+                                       metrics.resize_nearest(gt, hw), valid)
+                if cv_tiles is not None:
+                    X, y = metrics.patch_pixel_samples(tokens, gt, (gh, gw), fg, class_ids)
+                    if len(y):
+                        cv_tiles.append((X, y))
+        if (i + 1) % 10 == 0 or i + 1 == n:
+            print(f"  {i + 1}/{n}")
+
+    print(f"Done. Panels in {out_dir}")
+    if acc is not None:
+        s = acc.summary()
+        title = f"{args.model} ({args.source}" + (f": {args.checkpoint}" if args.checkpoint else "") + ")"
+        report = metrics.save_report(s, out_dir, title=title)
+        print(f"OA {s['overall_accuracy']:.4f} | AA {s['average_accuracy']:.4f} | "
+              f"MSE {s['mse']:.5f} (aligned {s['mse_aligned']:.5f}) -> {report}")
+
+    if cv_tiles is not None:
+        title = f"{args.model} ({args.source}" + (f": {args.checkpoint}" if args.checkpoint else "") + ")"
+        try:
+            # Patches are pooled across tiles; folds clamp to the rarest class count
+            # inside the probe, so cv["n_folds"] reports what actually ran.
+            if args.head == "mlp":
+                hidden = tuple(int(h) for h in args.mlp_hidden.split(",") if h.strip())
+                cv = metrics.kfold_mlp_probe(
+                    cv_tiles, class_ids, args.k_folds, args.cv_seed, hidden=hidden)
+            else:
+                cv = metrics.kfold_linear_probe(cv_tiles, class_ids, args.k_folds, args.cv_seed)
+        except ValueError as e:
+            print(f"  [warn] {args.head} probe skipped: {e}")
+        else:
+            cv_report = metrics.save_cv_report(
+                cv, out_dir, title=f"{args.head}-probe {cv['n_folds']}-fold CV — {title}")
+            print(f"CV OA {cv['overall_accuracy']:.4f} ± {cv['oa_std']:.4f} | "
+                  f"AA {cv['average_accuracy']:.4f} ± {cv['aa_std']:.4f} "
+                  f"({cv['n_folds']} folds over {cv['n_tiles']} tiles, "
+                  f"{cv['n_labeled_pixels']:,} labeled px) -> {cv_report}")
+
+####################################################################################################
+# H. scripts/prepare_hs_benchmarks.py
+####################################################################################################
+
+====================================================================================================
+H1. module docstring (old)
+  from : scripts/prepare_hs_benchmarks.py, original lines 1-15
+  why  : described cutting scenes into near-square pieces.
+----------------------------------------------------------------------------------------------------
+"""
+Turn the raw HS benchmark cubes in s3://.../crh6108/HS-SingleScene/ into the
+3-channel PCA tiles + matching GT crops that scripts/infer.py consumes.
+
+Per scene:  cube (H,W,B) -> PCA to 3 comps -> per-channel 2-98 pct stretch to
+uint8 [1,255] (0 is reserved for background, i.e. all-zero spectra) -> cut into
+near-square tiles along the long axis. Writes
+
+  <out>/<Scene>/tiles/<Scene>_t<i>.png     3-channel PCA tile
+  <out>/<Scene>/labels/<Scene>_t<i>.npy    GT crop (0 = unlabeled) -- omitted if no GT
+
+Label files share the tile stem, which is what ``infer.py --labels <dir>`` matches on.
+
+  python scripts/prepare_hs_benchmarks.py --raw data/hs_raw --out data/hs_bench
+"""
+
+====================================================================================================
+H2. tile_slices (aspect-ratio tiling)
+  from : scripts/prepare_hs_benchmarks.py, original lines 71-78
+  why  : answered the comment '# Why is the tiling so large?': a scene got round(long/short) pieces, i.e. 1-6 huge tiles, then each was squashed to 518x518. Now a scene is cropped to whole patches (eodino.tiling.crop_box) and the PATCHES are the tiles.
+----------------------------------------------------------------------------------------------------
+def tile_slices(h: int, w: int):
+    """Near-square tiles: split the long axis into round(long/short) equal parts."""
+    # Why is the tiling so large?
+    n = max(1, round(max(h, w) / min(h, w)))
+    axis = 0 if h >= w else 1
+    edges = np.linspace(0, (h, w)[axis], n + 1).astype(int)
+    for a, b in zip(edges[:-1], edges[1:]):
+        yield (slice(a, b), slice(None)) if axis == 0 else (slice(None), slice(a, b))
+
+====================================================================================================
+H3. main (old: wrote <Scene>_t<i>.png / .npy pieces)
+  from : scripts/prepare_hs_benchmarks.py, original lines 81-104
+  why  : now writes one cropped image + label per scene plus tiling.json.
+----------------------------------------------------------------------------------------------------
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--raw", default="data/hs_raw")
+    p.add_argument("--out", default="data/hs_bench")
+    args = p.parse_args()
+
+    for scene, (cube_f, gt_f) in SCENES.items():
+        cube = pick(read_mat(Path(args.raw) / cube_f), 3, cube_f)
+        img = cube_to_pca_rgb(cube)
+        gt = None
+        if gt_f:
+            gt = np.rint(pick(read_mat(Path(args.raw) / gt_f), 2, gt_f)).astype(np.int64)
+            assert gt.shape == img.shape[:2], f"{scene}: GT {gt.shape} != cube {img.shape[:2]}"
+        root = Path(args.out) / scene
+        (root / "tiles").mkdir(parents=True, exist_ok=True)
+        n = 0
+        for i, sl in enumerate(tile_slices(*img.shape[:2])):
+            Image.fromarray(img[sl]).save(root / "tiles" / f"{scene}_t{i}.png")
+            if gt is not None:
+                (root / "labels").mkdir(exist_ok=True)
+                np.save(root / "labels" / f"{scene}_t{i}.npy", gt[sl])
+            n += 1
+        cls = f"{len(np.unique(gt[gt > 0]))} classes" if gt is not None else "no GT"
+        print(f"{scene:12s} cube {cube.shape} -> {n} tile(s), {cls}")
+
+####################################################################################################
+# I. scripts/summarize_trial.py
+####################################################################################################
+
+====================================================================================================
+I1. summarize_trial.py (old, whole file)
+  from : scripts/summarize_trial.py, original lines 1-56
+  why  : wrote summary.csv and cv_summary.csv inside the run folder; replaced by ONE workbook <run>/<run>.xlsx with one sheet per metric. It also exited early (before the CV table) when no metrics.json existed, and silently skipped scenes without GT.
+----------------------------------------------------------------------------------------------------
+"""
+Collect each scene's metrics.json under a trial dir into one summary.csv.
+
+  python scripts/summarize_trial.py outputs/inf_patchsize14_kmeans2_trial1
+"""
+import csv
+import json
+import sys
+from pathlib import Path
+
+trial = Path(sys.argv[1])
+rows = []
+for f in sorted(trial.glob("*/metrics.json")):
+    s = json.loads(f.read_text())
+    rows.append({
+        "scene": f.parent.name,
+        "n_classes": len(s["class_ids"]),
+        "n_tiles": s["n_tiles"],
+        "n_labeled_pixels": s["n_labeled_pixels"],
+        "overall_accuracy": round(s["overall_accuracy"], 4),
+        "average_accuracy": round(s["average_accuracy"], 4),
+        "mse": round(s["mse"], 5),
+        "mse_aligned": round(s["mse_aligned"], 5),
+    })
+if not rows:
+    raise SystemExit(f"no metrics.json under {trial}")
+with open(trial / "summary.csv", "w", newline="") as fh:
+    w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+    w.writeheader()
+    w.writerows(rows)
+for r in rows:
+    print("  ".join(f"{k}={v}" for k, v in r.items()))
+
+# Supervised-probe CV scores, when the scored runs wrote cv_metrics.json.
+cv_rows = []
+for f in sorted(trial.glob("*/cv_metrics.json")):
+    s = json.loads(f.read_text())
+    cv_rows.append({
+        "scene": f.parent.name,
+        "classifier": s.get("classifier", "logreg"),
+        "n_classes": len(s["class_ids"]),
+        "n_folds": s["n_folds"],
+        "n_labeled_pixels": s["n_labeled_pixels"],
+        "overall_accuracy": round(s["overall_accuracy"], 4),
+        "oa_std": round(s["oa_std"], 4),
+        "average_accuracy": round(s["average_accuracy"], 4),
+        "aa_std": round(s["aa_std"], 4),
+    })
+if cv_rows:
+    with open(trial / "cv_summary.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(cv_rows[0]))
+        w.writeheader()
+        w.writerows(cv_rows)
+    print("-- probe CV --")
+    for r in cv_rows:
+        print("  ".join(f"{k}={v}" for k, v in r.items()))
+
+####################################################################################################
+# J. scripts/pretrain_ssl.py
+####################################################################################################
+
+====================================================================================================
+J1. module docstring (old)
+  from : scripts/pretrain_ssl.py, original lines 1-24
+  why  : rewritten for the unlabeled-only SSL track.
+----------------------------------------------------------------------------------------------------
+"""
+Variant 2 (EC2): continued (light) DINOv2 SSL pretraining on a PCA-tile subset.
+
+Warm-starts ViT-L/14 from the official backbone and continues SSL for a short
+schedule (configs/ssl_continued_vitl14.yaml), then you run scripts/infer.py with
+the produced checkpoint for a qualitative A/B against the off-the-shelf variant.
+
+What it does
+------------
+1. Carve a subset of the PCA tiles into ``data/ssl_subset`` (a fraction of tiles).
+2. Download the official dinov2_vitl14 backbone and remap it into an
+   SSLMetaArch-shaped checkpoint (student.backbone + teacher.backbone). SSL heads
+   start random — expected for a light warm-start.
+3. Re-exec under ``torchrun`` (upstream reads RANK/WORLD_SIZE from it), register
+   the EODinoTiles dataset in-process, and call upstream ``dinov2.train.train.main``.
+
+Usage (single GPU):
+  conda run -n dinov2 python scripts/pretrain_ssl.py \
+      --tiles data/pca_tiles --fraction 0.3 \
+      --output outputs/ssl_vitl14 --gpus 1
+
+Heavy step — run on an EC2 GPU with enough memory for ViT-L SSL (an 8 GB card
+will likely OOM; drop train.batch_size_per_gpu or use a larger instance).
+"""
+
+====================================================================================================
+J2. _link_tiles (old: name prefix)
+  from : scripts/pretrain_ssl.py, original lines 40-48
+  why  : the `prefix` existed only to mark benchmark tiles ('bench_').
+----------------------------------------------------------------------------------------------------
+def _link_tiles(paths, subset: Path, prefix: str = "") -> int:
+    """Symlink (copy as fallback) each tile into ``subset`` with an optional name prefix."""
+    for p in paths:
+        dest = subset / f"{prefix}{p.name}"
+        try:
+            dest.symlink_to(p.resolve())
+        except (OSError, NotImplementedError):
+            shutil.copy(p, dest)
+    return len(paths)
+
+====================================================================================================
+J3. make_subset (old: benchmark mixing)
+  from : scripts/pretrain_ssl.py, original lines 51-82
+  why  : mixing labeled benchmark scenes into SSL pretraining was removed so the benchmark test patches stay completely unseen. SSL now reads data/pca_tiles only.
+----------------------------------------------------------------------------------------------------
+def make_subset(tiles: Path, subset: Path, fraction: float, seed: int = 0,
+                benchmark_tiles: Path | None = None,
+                benchmark_fraction: float = 0.0) -> tuple[int, int]:
+    """Rebuild ``subset`` from a ``fraction`` of the PCA tiles, optionally mixing in a
+    ``benchmark_fraction`` of the HS benchmark tiles.
+
+    Benchmark tiles are taken only from each scene's ``<scene>/tiles/`` dir, so the GT
+    rasters under ``<scene>/labels/`` (``.npy``, which ``find_tiles`` would otherwise
+    pick up) never leak into the unlabeled SSL pool. They are linked with a ``bench_``
+    name prefix to avoid colliding with PCA tile names. Returns ``(n_pca, n_bench)``.
+    """
+    import numpy as np
+    from eodino.dataset import find_tiles
+    subset.mkdir(parents=True, exist_ok=True)
+    for old in find_tiles(subset):
+        old.unlink()
+    rng = np.random.default_rng(seed)
+
+    paths = find_tiles(tiles)
+    k = max(1, int(round(fraction * len(paths))))
+    pca = [paths[i] for i in rng.permutation(len(paths))[:k]]
+    n_pca = _link_tiles(pca, subset)
+
+    n_bench = 0
+    if benchmark_tiles and benchmark_fraction > 0:
+        bench_paths = [p for d in sorted(Path(benchmark_tiles).glob("*/tiles"))
+                       for p in find_tiles(d)]
+        if bench_paths:
+            kb = max(1, int(round(benchmark_fraction * len(bench_paths))))
+            bench = [bench_paths[i] for i in rng.permutation(len(bench_paths))[:kb]]
+            n_bench = _link_tiles(bench, subset, prefix="bench_")
+    return n_pca, n_bench
+
+====================================================================================================
+J4. _interp_pos_embed (duplicate)
+  from : scripts/pretrain_ssl.py, original lines 85-105
+  why  : duplicate of the backbone.py helper (now shared as eodino.backbone.interp_pos_embed).
+----------------------------------------------------------------------------------------------------
+def _interp_pos_embed(pos, new_grid: int):
+    """Resize a ViT ``pos_embed`` (1, 1+old**2, C) to (1, 1+new_grid**2, C).
+
+    The official ViT-L/14 was trained at 518px (37x37 patch grid); the light SSL
+    run uses 224px global crops (16x16). Bicubically interpolating the positional
+    grid lets the warm-start keep positional information instead of dropping
+    pos_embed on the shape mismatch (the model would otherwise reinit it random).
+    """
+    import math
+    import torch
+    cls, patch = pos[:, :1], pos[:, 1:]
+    n = patch.shape[1]
+    old = int(round(math.sqrt(n)))
+    if old * old != n or old == new_grid:
+        return pos
+    c = patch.shape[-1]
+    grid = patch.reshape(1, old, old, c).permute(0, 3, 1, 2).float()
+    grid = torch.nn.functional.interpolate(
+        grid, size=(new_grid, new_grid), mode="bicubic", align_corners=False)
+    grid = grid.permute(0, 2, 3, 1).reshape(1, new_grid * new_grid, c).to(pos.dtype)
+    return torch.cat([cls, grid], dim=1)
+
+====================================================================================================
+J5. _interp_patch_embed (duplicate)
+  from : scripts/pretrain_ssl.py, original lines 108-121
+  why  : duplicate of the backbone.py helper (now shared as eodino.backbone.interp_patch_embed).
+----------------------------------------------------------------------------------------------------
+def _interp_patch_embed(w, new_patch: int):
+    """Resize a patch_embed conv weight ``(C, 3, k, k)`` to ``(C, 3, new, new)``.
+
+    The official backbone was trained at patch 14; warm-starting a model built
+    with a different patch size needs the conv kernel resampled to that size, or
+    the weight is dropped on the shape mismatch (reinit random). No-op when equal.
+    """
+    import torch
+    k = w.shape[-1]
+    if k == new_patch:
+        return w
+    resized = torch.nn.functional.interpolate(
+        w.float(), size=(new_patch, new_patch), mode="bicubic", align_corners=False)
+    return resized.to(w.dtype)
+
+====================================================================================================
+J6. _remap_backbone_sd (old: used the local copies)
+  from : scripts/pretrain_ssl.py, original lines 124-142
+  why  : now calls the shared helpers (note the pos_embed helper takes a TOKEN count, so the new call passes grid*grid + 1).
+----------------------------------------------------------------------------------------------------
+def _remap_backbone_sd(sd: dict, crop_size: int = 224, patch: int = 14) -> dict:
+    """Backbone state_dict -> SSLMetaArch-shaped {student,teacher}.backbone.* dict.
+
+    ``pos_embed`` is interpolated to the SSL global-crop grid (crop_size/patch) and
+    ``patch_embed.proj`` to the target patch size, so both transfer instead of
+    being dropped on the shape mismatch when ``patch`` differs from the official 14.
+    """
+    sd = sd.get("model", sd.get("teacher", sd)) if isinstance(sd, dict) else sd
+    sd = {k.replace("backbone.", ""): v for k, v in sd.items()}
+    new_grid = crop_size // patch
+    remapped = {}
+    for k, v in sd.items():
+        if k == "pos_embed":
+            v = _interp_pos_embed(v, new_grid)
+        elif k == "patch_embed.proj.weight":
+            v = _interp_patch_embed(v, patch)
+        remapped[f"student.backbone.{k}"] = v
+        remapped[f"teacher.backbone.{k}"] = v
+    return remapped
+
+====================================================================================================
+J7. --benchmark-tiles / --benchmark-fraction arguments
+  from : scripts/pretrain_ssl.py, original lines 192-198
+  why  : benchmark mixing removed.
+----------------------------------------------------------------------------------------------------
+    p.add_argument("--benchmark-tiles", default=None,
+                   help="dir of prepared HS benchmark scenes (<scene>/tiles/*); a "
+                        "fraction of these tiles is folded into the SSL subset when "
+                        "--benchmark-fraction > 0. GT under <scene>/labels is ignored.")
+    p.add_argument("--benchmark-fraction", type=float, default=0.0,
+                   help="fraction of benchmark tiles to mix into SSL pretraining "
+                        "(0 = none; the unlabeled pool is PCA tiles only)")
+
+====================================================================================================
+J8. main(): make_subset call with benchmark options
+  from : scripts/pretrain_ssl.py, original lines 233-238
+  why  : benchmark mixing removed.
+----------------------------------------------------------------------------------------------------
+    # rank-0 prep
+    n_pca, n_bench = make_subset(
+        Path(args.tiles), Path(args.subset), args.fraction,
+        benchmark_tiles=Path(args.benchmark_tiles) if args.benchmark_tiles else None,
+        benchmark_fraction=args.benchmark_fraction)
+    print(f"[prep] SSL subset: {n_pca} PCA + {n_bench} benchmark tiles -> {args.subset}")
+
+####################################################################################################
+# K. requirements.txt
+####################################################################################################
+
+====================================================================================================
+K1. unused dependency
+  from : requirements.txt, original lines 18-18
+  why  : tqdm was never imported anywhere. (XlsxWriter was ADDED for the results workbook.)
+----------------------------------------------------------------------------------------------------
+tqdm>=4.66

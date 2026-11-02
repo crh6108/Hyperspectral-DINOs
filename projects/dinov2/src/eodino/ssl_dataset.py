@@ -21,6 +21,7 @@ from .dataset import find_tiles, load_tile
 
 
 def _ensure_submodule_on_path() -> None:
+    """Make Meta's `dinov2` package importable (it lives in external/dinov2)."""
     import sys
     sub = Path(__file__).resolve().parents[2] / "external" / "dinov2"
     if str(sub) not in sys.path:
@@ -38,16 +39,16 @@ def make_dataset_class():
         def __init__(self, *, root: str, transform=None, target_transform=None, **kw):
             super().__init__(root=root, transform=transform,
                              target_transform=target_transform)
-            self.paths = find_tiles(root)
+            self.paths = find_tiles(root)                # every image file under root
             if not self.paths:
                 raise FileNotFoundError(f"no tiles under {root}")
 
         def get_image_data(self, index: int) -> bytes:
             from PIL import Image  # lazy
             arr = load_tile(self.paths[index])          # (H, W, 3) uint8
-            buf = io.BytesIO()
+            buf = io.BytesIO()                          # an in-memory "file"
             Image.fromarray(arr).save(buf, format="PNG")
-            return buf.getvalue()
+            return buf.getvalue()                       # the PNG bytes upstream expects
 
         def get_target(self, index: int) -> Any:
             return 0                                    # SSL: labels unused
@@ -64,12 +65,13 @@ def register(name: str = "EODinoTiles") -> None:
     from dinov2.data import loaders  # type: ignore
 
     cls = make_dataset_class()
-    original = loaders._parse_dataset_str
+    original = loaders._parse_dataset_str                # keep Meta's own parser as the fallback
 
     def patched(dataset_str: str):
+        # "EODinoTiles:root=data/x" -> (our class, {"root": "data/x"})
         if dataset_str.split(":")[0] == name:
             kwargs = dict(tok.split("=") for tok in dataset_str.split(":")[1:])
             return cls, kwargs
-        return original(dataset_str)
+        return original(dataset_str)                     # anything else: Meta's normal behaviour
 
-    loaders._parse_dataset_str = patched
+    loaders._parse_dataset_str = patched                 # swap in our version

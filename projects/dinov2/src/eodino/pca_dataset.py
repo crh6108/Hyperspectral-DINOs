@@ -4,8 +4,9 @@ pca_dataset — the PCA tile *source*.
 Dimensionality reduction (hyperspectral -> 3 channels) is done by a separate body
 of code and its output — already tiled, DINOv2-ready PCA tiles — is published to a
 prefix in the ARL GovCloud bucket. This module just resolves that S3 source and
-mirrors it to local disk; both DINOv2 variants then read the local tiles via
-:class:`eodino.dataset.PCATileDataset`.
+mirrors it to local disk; inference and SSL pretraining then read the local tiles via
+:class:`eodino.dataset.PCATileDataset`. (Running fully locally? Skip this module and
+point ``--data`` at a folder that already has the tiles.)
 
     ARL S3  s3://<bucket>/<pca_prefix>/  ──sync──►  local tiles ──► DINOv2
 
@@ -23,7 +24,7 @@ from . import aws
 
 def source_uri(cfg: Optional[aws.AwsConfig] = None) -> str:
     """The ``s3://bucket/pca_prefix/`` where the pre-tiled PCA tiles live."""
-    cfg = cfg or aws.AwsConfig.from_env()
+    cfg = cfg or aws.AwsConfig.from_env()      # bucket/prefix come from EODINO_* env vars
     return cfg.pca_uri()
 
 

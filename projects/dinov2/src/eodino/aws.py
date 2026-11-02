@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -87,10 +88,15 @@ def s3(cfg: Optional[AwsConfig] = None):
     return session(cfg).client("s3")
 
 
-def upload(local_path: str | os.PathLike, s3_uri: str, cfg: Optional[AwsConfig] = None) -> None:
-    """Upload a local file to ``s3://bucket/key``."""
+def upload(local_path: str | os.PathLike, s3_uri: str, cfg: Optional[AwsConfig] = None,
+           client=None) -> None:
+    """Upload a local file to ``s3://bucket/key``.
+
+    Pass an existing ``client`` (from :func:`s3`) when uploading many files, so one
+    connection is reused instead of building a new one per file.
+    """
     bucket, key = _split_s3_uri(s3_uri)
-    s3(cfg).upload_file(str(local_path), bucket, key)
+    (client or s3(cfg)).upload_file(str(local_path), bucket, key)
 
 
 def download(s3_uri: str, local_path: str | os.PathLike, cfg: Optional[AwsConfig] = None) -> Path:
@@ -116,16 +122,28 @@ def sync_prefix(s3_prefix_uri: str, local_dir: str | os.PathLike, cfg: Optional[
 
     Used to pull the pre-tiled PCA dataset once, then read from local disk.
     """
-    bucket, prefix = _split_s3_uri(s3_prefix_uri)
+    _, prefix = _split_s3_uri(s3_prefix_uri)
     root = Path(local_dir)
     for uri in list_uris(s3_prefix_uri, cfg):
-        rel = _split_s3_uri(uri)[1][len(prefix):].lstrip("/")
-        if not rel:
+        rel = _split_s3_uri(uri)[1][len(prefix):].lstrip("/")   # path below the prefix
+        if not rel:                                              # the "folder" marker itself
             continue
         dest = root / rel
-        if not dest.exists():
+        if not dest.exists():                                    # skip files we already have
             download(uri, dest, cfg)
     return root
+
+
+def files_to_push(local_dir: str | os.PathLike, pattern: str = "*",
+                  exclude: tuple[str, ...] = ()) -> list[Path]:
+    """The files under ``local_dir`` that match ``pattern`` and none of the ``exclude`` globs.
+
+    ``exclude`` patterns (e.g. ``"*.pth"``) are tested against the file name, so big
+    weight files can be kept out of a results upload.
+    """
+    root = Path(local_dir)
+    return [p for p in sorted(root.rglob(pattern))
+            if p.is_file() and not any(fnmatch(p.name, x) for x in exclude)]
 
 
 def upload_dir(
@@ -133,8 +151,9 @@ def upload_dir(
     s3_prefix_uri: str,
     cfg: Optional[AwsConfig] = None,
     pattern: str = "*",
+    exclude: tuple[str, ...] = (),
 ) -> int:
-    """Upload every file under ``local_dir`` to ``s3_prefix_uri`` (recursive).
+    """Upload every matching file under ``local_dir`` to ``s3_prefix_uri`` (recursive).
 
     Preserves the tree beneath ``local_dir`` as the key suffix. Returns the count
     uploaded. Used to push inference results (``outputs/``) back to the workspace
@@ -142,11 +161,25 @@ def upload_dir(
     """
     root = Path(local_dir)
     base = s3_prefix_uri.rstrip("/")
-    n = 0
-    for path in sorted(root.rglob(pattern)):
-        if not path.is_file():
-            continue
+    files = files_to_push(root, pattern, exclude)
+    client = s3(cfg) if files else None            # ONE client for the whole upload
+    for path in files:
         rel = path.relative_to(root).as_posix()
-        upload(path, f"{base}/{rel}", cfg)
-        n += 1
-    return n
+        upload(path, f"{base}/{rel}", cfg, client=client)
+    return len(files)
+
+
+def resolve_labels(spec: str, dest: str | os.PathLike = "data/hs_labels",
+                   cfg: Optional[AwsConfig] = None) -> Path:
+    """A local path for a ``--labels`` value, downloading from S3 first when needed.
+
+    * a normal path (file or folder)  -> returned unchanged (no network, local-only runs)
+    * ``s3://.../`` (ends with ``/``) -> the whole prefix is mirrored into ``dest``
+      (needs the ``s3:ListBucket`` permission)
+    * ``s3://.../file``               -> that single file is downloaded into ``dest``
+    """
+    if not spec.startswith("s3://"):
+        return Path(spec)
+    if spec.endswith("/"):
+        return sync_prefix(spec, dest, cfg)
+    return download(spec, Path(dest) / Path(spec).name, cfg)

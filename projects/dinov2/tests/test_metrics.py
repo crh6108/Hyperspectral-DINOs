@@ -1,0 +1,177 @@
+"""
+Plain-assert tests for eodino.metrics (needs numpy, scikit-learn, scipy, matplotlib; no torch).
+
+  python tests/test_metrics.py
+"""
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from eodino import metrics, tiling  # noqa: E402
+
+CLASS_IDS = [3, 7, 12]          # deliberately not 0..k-1: the code must map ids to matrix slots
+
+
+def make_scene(n=300, dim=8, unlabeled_frac=0.2, seed=0):
+    """Three well-separated Gaussian blobs, one per class; some tiles unlabeled (-1)."""
+    rng = np.random.default_rng(seed)
+    cls = rng.integers(0, 3, n)
+    centers = np.array([[0.0] * dim, [6.0] * dim, [-6.0] * dim])
+    X = centers[cls] + rng.normal(0, 1.0, (n, dim))
+    y = np.array(CLASS_IDS)[cls]
+    y[rng.random(n) < unlabeled_frac] = -1
+    return X.astype(np.float32), y.astype(np.int64)
+
+
+def test_every_head_scores_well_on_separable_blobs():
+    X, y = make_scene()
+    for head in metrics.HEADS:
+        for cv in (0, 1):
+            folds = tiling.make_folds(len(y), 70, 30, cv=cv, seed=0)
+            s = metrics.evaluate_folds(X, y, folds, CLASS_IDS, head=head, hidden=(16,), seed=0)
+            assert s["classifier"] == head
+            assert s["overall_accuracy"] > 0.9, (head, cv, s["overall_accuracy"])
+            assert s["n_folds"] == len(folds) == (3 if cv else 1)
+
+
+def test_confusion_counts_match_the_labeled_test_tiles():
+    X, y = make_scene()
+    folds = tiling.make_folds(len(y), 70, 30, cv=1, seed=0)
+    s = metrics.evaluate_folds(X, y, folds, CLASS_IDS, head="logreg")
+    cm = np.array(s["confusion_matrix"])
+    # CV tests every tile once, so the matrix covers exactly the labeled tiles
+    assert cm.sum() == s["n_scored_tiles"] == int((y >= 0).sum())
+    assert s["class_support"] == [int((y == c).sum()) for c in CLASS_IDS]
+    # OA is the mean of the per-fold OAs
+    oas = [r["oa"] for r in s["per_fold"]]
+    assert abs(s["overall_accuracy"] - np.mean(oas)) < 1e-12
+    assert abs(s["oa_std"] - np.std(oas)) < 1e-12
+    # each fold's train/test tile counts add back up to all tiles
+    for r in s["per_fold"]:
+        assert r["train_tiles"] + r["test_tiles"] == len(y)
+
+
+def test_unlabeled_tiles_never_train_or_score():
+    X, y = make_scene(unlabeled_frac=0.5)
+    folds = tiling.make_folds(len(y), 70, 30, cv=0, seed=2)
+    s = metrics.evaluate_folds(X, y, folds, CLASS_IDS, head="logreg")
+    rec = s["per_fold"][0]
+    te_all = folds[0][1]
+    assert s["n_scored_tiles"] == rec["labeled_test"] == int((y[te_all] >= 0).sum())
+    assert rec["labeled_test"] < rec["test_tiles"]                  # some test tiles were unlabeled
+    assert s["oa_std"] is None and s["aa_std"] is None             # one fold -> no spread
+
+
+def test_single_split_matches_manual_scoring():
+    X, y = make_scene(seed=5)
+    tr, te = tiling.split_patches(len(y), 70, 30, seed=5)
+    s = metrics.evaluate_folds(X, y, [(tr, te)], CLASS_IDS, head="logreg")
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
+    ltr, lte = tr[y[tr] >= 0], te[y[te] >= 0]
+    sc = StandardScaler().fit(X[ltr])
+    pred = LogisticRegression(max_iter=1000).fit(sc.transform(X[ltr]), y[ltr]).predict(sc.transform(X[lte]))
+    assert abs(s["overall_accuracy"] - float((pred == y[lte]).mean())) < 1e-12
+
+
+def test_kmeans_head_names_clusters_from_train_labels_only():
+    rng = np.random.default_rng(0)
+    Xa = rng.normal(0, 0.3, (60, 4))
+    Xb = rng.normal(8, 0.3, (60, 4))
+    X = np.vstack([Xa, Xb])
+    y = np.array([5] * 60 + [9] * 60)
+    head = metrics.KMeansHead(n_clusters=2, seed=0).fit(X, y)
+    assert sorted(head.cluster_to_class_.tolist()) == [5, 9]
+    # prediction needs only embeddings (no labels), and follows the train naming
+    assert (head.predict(Xa) == 5).all() and (head.predict(Xb) == 9).all()
+    # swap which cluster the train labels call which class: the predictions swap with them
+    flipped = metrics.KMeansHead(n_clusters=2, seed=0).fit(X, np.where(y == 5, 9, 5))
+    assert (flipped.predict(Xa) == 9).all() and (flipped.predict(Xb) == 5).all()
+
+
+def test_kmeans_head_with_more_clusters_than_classes():
+    rng = np.random.default_rng(1)
+    X = np.vstack([rng.normal(0, .3, (40, 3)), rng.normal(9, .3, (40, 3))])
+    y = np.array([1] * 40 + [2] * 40)
+    head = metrics.KMeansHead(n_clusters=4, seed=0).fit(X, y)
+    assert set(head.cluster_to_class_.tolist()) <= {1, 2}           # leftover clusters get a real class
+    assert (head.predict(X) == y).all()
+
+
+def test_fold_with_one_train_class_is_skipped_not_crashed():
+    X, y = make_scene()
+    labeled = np.where(y >= 0)[0]
+    only_one = labeled[y[labeled] == CLASS_IDS[0]][:20]             # train side has a single class
+    rest = np.setdiff1d(np.arange(len(y)), only_one)
+    good_tr, good_te = tiling.split_patches(len(y), 70, 30, seed=0)
+    s = metrics.evaluate_folds(X, y, [(only_one, rest), (good_tr, good_te)], CLASS_IDS, head="logreg")
+    assert s["per_fold"][0]["skipped"] and s["per_fold"][0]["oa"] is None
+    assert s["per_fold"][1]["oa"] is not None
+    assert s["n_folds"] == 2 and s["n_folds_scored"] == 1
+
+
+def test_missing_classes_are_recorded_per_fold():
+    X, y = make_scene()
+    drop = y == CLASS_IDS[2]
+    tr = np.where(~drop)[0]                                         # class 12 absent from train
+    te = np.arange(len(y))
+    s = metrics.evaluate_folds(X, y, [(tr, te)], CLASS_IDS, head="logreg")
+    assert s["per_fold"][0]["missing_in_train"] == [CLASS_IDS[2]]
+    assert s["per_fold"][0]["missing_in_test"] == []
+
+
+def test_too_few_classes_raises():
+    X, y = make_scene()
+    y[:] = np.where(y >= 0, CLASS_IDS[0], -1)
+    try:
+        metrics.evaluate_folds(X, y, tiling.make_folds(len(y), 70, 30, 0), CLASS_IDS, head="logreg")
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError")
+
+
+def test_unknown_head_raises():
+    try:
+        metrics.build_head("svm", 3)
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError")
+
+
+def test_mse_accumulator():
+    img = np.random.default_rng(0).integers(1, 255, (16, 16, 3), dtype=np.uint8)
+    valid = np.ones((16, 16), dtype=bool)
+    acc = metrics.MseAccumulator()
+    assert np.isnan(acc.summary()["mse"])                           # nothing added yet
+    acc.add_reconstruction(img, img, valid)
+    s = acc.summary()
+    assert s["mse"] < 1e-12 and s["mse_aligned"] < 1e-12
+    inverted = 255 - img                                            # sign flip: raw MSE large, aligned ~0
+    acc2 = metrics.MseAccumulator()
+    acc2.add_reconstruction(inverted, img, valid)
+    s2 = acc2.summary()
+    assert s2["mse"] > 0.05 and s2["mse_aligned"] < 1e-9
+
+
+def test_save_report_writes_png_and_json():
+    X, y = make_scene()
+    for cv in (0, 1):
+        s = metrics.evaluate_folds(X, y, tiling.make_folds(len(y), 70, 30, cv), CLASS_IDS, head="logreg")
+        s.update(mse=0.01, mse_aligned=0.005)
+        with tempfile.TemporaryDirectory() as d:
+            png = metrics.save_report(s, d, title="test")
+            assert png.exists() and png.stat().st_size > 5000
+            assert json.loads((Path(d) / "metrics.json").read_text())["classifier"] == "logreg"
+
+
+if __name__ == "__main__":
+    tests = [(k, v) for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for name, fn in tests:
+        fn()
+        print(f"ok  {name}")
+    print(f"{len(tests)} passed")

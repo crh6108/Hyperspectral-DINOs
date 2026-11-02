@@ -1,23 +1,37 @@
 """
 Turn the raw HS benchmark cubes in s3://.../crh6108/HS-SingleScene/ into the
-3-channel PCA tiles + matching GT crops that scripts/infer.py consumes.
+3-channel PCA images + matching GT rasters that scripts/infer.py consumes.
 
 Per scene:  cube (H,W,B) -> PCA to 3 comps -> per-channel 2-98 pct stretch to
-uint8 [1,255] (0 is reserved for background, i.e. all-zero spectra) -> cut into
-near-square tiles along the long axis. Writes
+uint8 [1,255] (0 is reserved for background, i.e. all-zero spectra) -> trim the border
+so height and width are multiples of --patch-size. Writes
 
-  <out>/<Scene>/tiles/<Scene>_t<i>.png     3-channel PCA tile
-  <out>/<Scene>/labels/<Scene>_t<i>.npy    GT crop (0 = unlabeled) -- omitted if no GT
+  <out>/<Scene>/tiles/<Scene>.png      3-channel PCA image, cropped
+  <out>/<Scene>/labels/<Scene>.npy     GT raster, cropped the same way (0 = unlabeled) -- omitted if no GT
+  <out>/<Scene>/tiling.json            what was cropped (original/kept size, pixels removed per side)
 
-Label files share the tile stem, which is what ``infer.py --labels <dir>`` matches on.
+Why one image per scene (the old script cut each scene into 1-6 big pieces): in this
+project a "tile" is one PATCH, the patch-size x patch-size square DINOv2 turns into one
+embedding. infer.py gives the whole cropped scene to DINOv2 once and splits those PATCHES
+into train / test, so no cutting into smaller files is needed here. The only thing done
+to the scene is the centered crop, which is why the pixels it removes are reported.
 
-  python scripts/prepare_hs_benchmarks.py --raw data/hs_raw --out data/hs_bench
+Label files share the image stem, which is what ``infer.py --labels <dir>`` matches on.
+
+  python scripts/prepare_hs_benchmarks.py --raw data/hs_raw --out data/hs_bench --patch-size 14
 """
 import argparse
+import json
+import sys
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
+
+# Make `import eodino` work when this file is run directly (the package lives in ../src).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from eodino import tiling  # noqa: E402
 
 # scene -> (cube file, gt file or None)
 SCENES = {
@@ -44,6 +58,7 @@ def read_mat(path: Path) -> dict[str, np.ndarray]:
 
 
 def pick(arrs: dict[str, np.ndarray], ndim: int, what: str) -> np.ndarray:
+    """The one array in the file with ``ndim`` dimensions (cube = 3, labels = 2)."""
     c = [v for v in arrs.values() if v.ndim == ndim]
     if len(c) != 1:
         raise ValueError(f"{what}: expected one {ndim}-D array, found {[v.shape for v in arrs.values()]}")
@@ -53,36 +68,56 @@ def pick(arrs: dict[str, np.ndarray], ndim: int, what: str) -> np.ndarray:
 def cube_to_pca_rgb(cube: np.ndarray) -> np.ndarray:
     """(H,W,B) -> (H,W,3) uint8 in [1,255]; all-zero spectra -> 0 (background)."""
     h, w, b = cube.shape
-    x = np.nan_to_num(cube.reshape(-1, b).astype(np.float32))
-    valid = (x != 0).any(axis=1)
+    x = np.nan_to_num(cube.reshape(-1, b).astype(np.float32))      # one row per pixel
+    valid = (x != 0).any(axis=1)                                   # False = all-zero background
     fit = x[valid]
     mean = fit.mean(axis=0)
-    cov = (fit - mean).T @ (fit - mean) / max(len(fit) - 1, 1)
-    _, vecs = np.linalg.eigh(cov)                     # ascending eigenvalues
-    comps = (x - mean) @ vecs[:, ::-1][:, :3]
+    cov = (fit - mean).T @ (fit - mean) / max(len(fit) - 1, 1)     # band-to-band covariance
+    _, vecs = np.linalg.eigh(cov)                                  # ascending eigenvalues
+    comps = (x - mean) @ vecs[:, ::-1][:, :3]                      # keep the 3 biggest directions
     out = np.zeros((h * w, 3), dtype=np.uint8)
     for k in range(3):
-        lo, hi = np.percentile(comps[valid, k], [2, 98])
+        lo, hi = np.percentile(comps[valid, k], [2, 98])           # ignore the extreme 2% each end
         out[:, k] = 1 + np.clip((comps[:, k] - lo) / (hi - lo + 1e-12), 0, 1) * 254
     out[~valid] = 0
     return out.reshape(h, w, 3)
 
 
-def tile_slices(h: int, w: int):
-    """Near-square tiles: split the long axis into round(long/short) equal parts."""
-    n = max(1, round(max(h, w) / min(h, w)))
-    axis = 0 if h >= w else 1
-    edges = np.linspace(0, (h, w)[axis], n + 1).astype(int)
-    for a, b in zip(edges[:-1], edges[1:]):
-        yield (slice(a, b), slice(None)) if axis == 0 else (slice(None), slice(a, b))
+def prepare_scene(img: np.ndarray, gt: np.ndarray | None, patch: int, root: Path, scene: str) -> dict:
+    """Crop one scene to a patch multiple and write its files under ``root``; returns the tiling record."""
+    crop = tiling.crop_box(img.shape[0], img.shape[1], patch)
+    info = crop.to_dict()
+
+    (root / "tiles").mkdir(parents=True, exist_ok=True)
+    # Remove files an older version of this script left behind (<Scene>_t0.png, ...), so
+    # infer.py doesn't find both the old pieces and the new single image.
+    for old in (root / "tiles").glob(f"{scene}_t*.png"):
+        old.unlink()
+    Image.fromarray(crop.apply(img)).save(root / "tiles" / f"{scene}.png")
+
+    if gt is not None:
+        (root / "labels").mkdir(exist_ok=True)
+        for old in (root / "labels").glob(f"{scene}_t*.npy"):
+            old.unlink()
+        np.save(root / "labels" / f"{scene}.npy", crop.apply(gt))   # same crop as the image
+        info["labeled_px"] = int((gt > 0).sum())
+        info["labeled_removed_px"] = int((gt > 0).sum() - (crop.apply(gt) > 0).sum())
+    else:
+        info["labeled_px"] = info["labeled_removed_px"] = 0
+
+    (root / "tiling.json").write_text(json.dumps(info, indent=2))
+    return info
 
 
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--raw", default="data/hs_raw")
-    p.add_argument("--out", default="data/hs_bench")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--raw", default="data/hs_raw", help="folder with the raw .mat cubes and GT files")
+    p.add_argument("--out", default="data/hs_bench", help="folder to write the prepared scenes into")
+    p.add_argument("--patch-size", type=int, default=14,
+                   help="DINOv2 patch size; every scene is cropped to a multiple of it")
     args = p.parse_args()
 
+    rows = []
     for scene, (cube_f, gt_f) in SCENES.items():
         cube = pick(read_mat(Path(args.raw) / cube_f), 3, cube_f)
         img = cube_to_pca_rgb(cube)
@@ -90,17 +125,17 @@ def main():
         if gt_f:
             gt = np.rint(pick(read_mat(Path(args.raw) / gt_f), 2, gt_f)).astype(np.int64)
             assert gt.shape == img.shape[:2], f"{scene}: GT {gt.shape} != cube {img.shape[:2]}"
-        root = Path(args.out) / scene
-        (root / "tiles").mkdir(parents=True, exist_ok=True)
-        n = 0
-        for i, sl in enumerate(tile_slices(*img.shape[:2])):
-            Image.fromarray(img[sl]).save(root / "tiles" / f"{scene}_t{i}.png")
-            if gt is not None:
-                (root / "labels").mkdir(exist_ok=True)
-                np.save(root / "labels" / f"{scene}_t{i}.npy", gt[sl])
-            n += 1
-        cls = f"{len(np.unique(gt[gt > 0]))} classes" if gt is not None else "no GT"
-        print(f"{scene:12s} cube {cube.shape} -> {n} tile(s), {cls}")
+        info = prepare_scene(img, gt, args.patch_size, Path(args.out) / scene, scene)
+        rows.append((scene, info, "no GT" if gt is None else f"{len(np.unique(gt[gt > 0]))} classes"))
+
+    # Summary table: how much of each scene the crop threw away.
+    print(f"{'scene':12s} {'original':>11s} {'kept':>11s} {'grid':>9s} {'tiles':>6s} "
+          f"{'removed px':>11s} {'%':>5s}  {'labeled px lost':>15s}  GT")
+    for scene, i, gt_note in rows:
+        print(f"{scene:12s} {i['original_shape'][0]:>5d}x{i['original_shape'][1]:<5d} "
+              f"{i['kept_shape'][0]:>5d}x{i['kept_shape'][1]:<5d} "
+              f"{i['grid'][0]:>4d}x{i['grid'][1]:<4d} {i['tiles']:>6d} "
+              f"{i['removed_px']:>11,d} {i['removed_pct']:>5.1f}  {i['labeled_removed_px']:>15,d}  {gt_note}")
 
 
 if __name__ == "__main__":

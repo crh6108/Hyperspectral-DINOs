@@ -1,175 +1,242 @@
 """
-Inference + qualitative road/not-road panels (both variants).
+Run a frozen DINOv2 over each image, draw picture panels, and (with --labels) score it.
 
-Runs one DINOv2 backbone over the PCA-tile dataset and writes, per tile, a
-side-by-side panel: [input | feature-PCA overlay | road mask].
+Per image it writes a side-by-side panel: [input | feature-PCA overlay | KMeans mask].
 
-Variant 1 (off-the-shelf):
-  conda run -n dinov2 python scripts/infer.py \
-      --data data/pca_tiles --model dinov2_vitl14 --source hub \
-      --out outputs/offtheshelf
+With --labels it also measures how well the embeddings separate the ground-truth classes:
+  1. every image is cropped to a whole number of patches (see eodino.tiling) and sent
+     through DINOv2 ONCE at its real size -- each patch gets one embedding vector;
+  2. the patches are randomly split into TRAIN and TEST (--split), or into CV folds;
+  3. a small head (--head mlp | logreg | kmeans) is fitted on the labeled TRAIN patches
+     and scored on the labeled TEST patches. The DINOv2 weights are never changed.
+Results: <out>/metrics.json, <out>/metrics.png and <out>/split.json.
 
-Variant 2 (continued-SSL weights):
-  conda run -n dinov2 python scripts/infer.py \
-      --data data/pca_tiles --model dinov2_vitl14 --source local \
-      --checkpoint checkpoints/ssl_vitl14/last.pth \
-      --out outputs/ssl
+Meta's official weights (downloads them; needs internet):
+  python scripts/infer.py --data data/hs_bench/Salinas/tiles \
+      --labels data/hs_bench/Salinas/labels --out outputs/salinas
 
-Point --data at a local tile dir, or pass --s3-prefix to sync from ARL first.
+Your own / staged weights (air-gapped machine, or continued-SSL output):
+  python scripts/infer.py --data data/hs_bench/Salinas/tiles \
+      --labels data/hs_bench/Salinas/labels \
+      --checkpoint checkpoints/dinov2_vitl14_pretrain.pth --out outputs/salinas
+
+Local or cloud: --data and --labels can be folders on disk, or --labels can be an s3://
+path (downloaded first). Pass --s3-prefix to fill an EMPTY --data folder from S3.
 """
 import argparse
+import json
 import sys
 from pathlib import Path
 
 import numpy as np
-import torch
 
+# Make `import eodino` work when this file is run directly (the package lives in ../src).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from eodino import aws, backbone, dataset, feature_pca, metrics  # noqa: E402
+from eodino import aws, backbone, dataset, feature_pca, metrics, tiling  # noqa: E402
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--data", default="data/pca_tiles", help="local PCA-tile dir")
-    p.add_argument("--s3-prefix", default=None, help="ARL prefix to sync if --data empty")
-    p.add_argument("--model", default="dinov2_vitl14")
-    p.add_argument("--source", choices=["hub", "local"], default="hub")
-    p.add_argument("--checkpoint", default=None, help="local SSL weights (Variant 2)")
-    p.add_argument("--patch-size", type=int, default=14, choices=[1, 2, 7, 14],
-                   help="ViT patch-embedding size. Only 14 has official pretrained "
-                        "weights; other sizes need a matching local --checkpoint "
-                        "(--source local). --image-size must be divisible by this.")
-    p.add_argument("--image-size", type=int, default=518,
-                   help="divisible by --patch-size")
-    p.add_argument("--out", default="outputs/infer")
-    p.add_argument("--limit", type=int, default=0, help="cap tiles (0 = all)")
-    p.add_argument("--kmeans-k", type=int, default=2,
-                   help="number of KMeans clusters over patch embeddings")
-    p.add_argument("--bg-threshold", type=int, default=0,
-                   help="patches whose pixels are all <= this are background "
-                        "(the AVIRIS all-zero borders) and are ignored")
-    p.add_argument("--road-cluster", type=int, default=None,
-                   help="force which cluster (0..k-1) is 'road' -> binary mask. "
-                        "Default: k=2 uses the minority cluster; k>2 shows all "
-                        "clusters colorized so you can pick the road index.")
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    # --- inputs ---------------------------------------------------------------
+    p.add_argument("--data", default="data/pca_tiles", help="folder of images (PCA tiles)")
+    p.add_argument("--s3-prefix", default=None, help="S3 prefix to download into --data if it is empty")
     p.add_argument("--labels", default=None,
-                   help="GT label raster(s) -> writes <out>/metrics.png + metrics.json. "
-                        "A local file (one whole-scene GT), a local dir (files named "
-                        "<tile-name>.<ext>), or an s3:// file/prefix. 0 = unlabeled.")
+                   help="ground-truth rasters: a file (one whole scene), a folder (files named "
+                        "<image-name>.<ext>), or an s3:// file/prefix. 0 = unlabeled. "
+                        "Turns scoring on.")
     p.add_argument("--label-key", default=None,
                    help="variable name inside a .mat/.npz label file (auto if unambiguous)")
-    p.add_argument("--k-folds", type=int, default=0,
-                   help="k-fold CV of a supervised LogisticRegression linear probe on "
-                        "the labeled patches (needs --labels); writes <out>/cv_metrics.png "
-                        "+ cv_metrics.json. 0 = off (default).")
-    p.add_argument("--cv-seed", type=int, default=0,
-                   help="shuffle seed for the k-fold tile split")
+    p.add_argument("--limit", type=int, default=0, help="only use the first N images (0 = all)")
+    # --- model ----------------------------------------------------------------
+    p.add_argument("--model", default="dinov2_vitl14", help="DINOv2 architecture name")
+    p.add_argument("--checkpoint", default=None,
+                   help="local weights file. Leave out to download Meta's official weights.")
+    p.add_argument("--patch-size", type=int, default=14, choices=[1, 2, 7, 14],
+                   help="ViT patch size (the 'tile' size in pixels). Only 14 has official "
+                        "weights; other sizes need a matching --checkpoint.")
+    # --- scoring (used with --labels) -----------------------------------------
+    p.add_argument("--head", choices=list(metrics.HEADS), default="mlp",
+                   help="what is trained on the train patches: 'mlp' (small neural net, "
+                        "default), 'logreg' (logistic regression), or 'kmeans' "
+                        "(clusters named by the train labels)")
+    p.add_argument("--mlp-hidden", default="512,128",
+                   help="hidden-layer widths for --head mlp, comma-separated")
+    p.add_argument("--split", nargs=3, type=float, default=[70, 30, 1],
+                   metavar=("TRAIN", "TEST", "CV"),
+                   help="TRAIN and TEST are the ratio of patches (70 30 = 70%% / 30%%); "
+                        "CV = 1 runs cross-validation (k = round(1/test share) folds, e.g. "
+                        "70:30 -> 3 folds), CV = 0 does one plain split. Default: 70 30 1")
+    p.add_argument("--seed", type=int, default=0, help="seed for the random split (and MLP/KMeans)")
+    # --- picture panels ---------------------------------------------------------
+    p.add_argument("--kmeans-k", type=int, default=0,
+                   help="clusters in the panel mask. 0 (default) = the number of GT classes "
+                        "when --labels is given, otherwise 2")
+    p.add_argument("--bg-threshold", type=int, default=0,
+                   help="pixels at or below this value are background (the all-zero borders)")
+    p.add_argument("--road-cluster", type=int, default=None,
+                   help="force which cluster (0..k-1) is 'road' -> binary mask. Default: k=2 "
+                        "uses the smaller cluster; k>2 colours every cluster.")
+    p.add_argument("--out", default="outputs/infer", help="output folder")
     return p.parse_args()
 
 
-def resolve_labels(spec: str) -> Path:
-    """Local path for ``--labels``, syncing from S3 first when given an s3:// URI."""
-    if not spec.startswith("s3://"):
-        return Path(spec)
-    dest = Path("data/hs_labels")
-    if spec.endswith("/"):
-        return aws.sync_prefix(spec, dest)        # needs s3:ListBucket
-    return aws.download(spec, dest / Path(spec).name)
+def parse_hidden(text: str) -> tuple[int, ...]:
+    """'512,128' -> (512, 128); stops early with a clear message on a typo."""
+    try:
+        hidden = tuple(int(h) for h in text.split(",") if h.strip())
+    except ValueError:
+        raise SystemExit(f"--mlp-hidden must be comma-separated integers, got {text!r}")
+    if not hidden or min(hidden) < 1:
+        raise SystemExit(f"--mlp-hidden needs at least one positive width, got {text!r}")
+    return hidden
+
+
+def load_prepared_tiling(data_dir: str):
+    """The ``tiling.json`` written by prepare_hs_benchmarks.py (one folder above ``tiles/``), if any."""
+    f = Path(data_dir).parent / "tiling.json"
+    return json.loads(f.read_text()) if f.is_file() else None
+
+
+def embed(model, tensor):
+    """One image -> its ``(n_patches, C)`` patch embeddings (a whole scene in one pass)."""
+    import torch
+    try:
+        return backbone.patch_features(model, tensor.unsqueeze(0))[0]
+    except torch.cuda.OutOfMemoryError:
+        raise SystemExit(
+            f"GPU ran out of memory embedding a {tuple(tensor.shape[-2:])} image in one pass "
+            "(self-attention memory grows with the square of the patch count). Free the GPU, "
+            "use a smaller image / larger --patch-size, or run on a bigger GPU.")
 
 
 def main():
     args = parse_args()
-    if args.road_cluster is not None and not (0 <= args.road_cluster < args.kmeans_k):
-        raise SystemExit(
-            f"--road-cluster must be in [0, {args.kmeans_k - 1}] for k={args.kmeans_k}")
-    if args.image_size % args.patch_size != 0:
-        raise SystemExit(
-            f"--image-size {args.image_size} must be divisible by "
-            f"--patch-size {args.patch_size}")
-    ds = dataset.PCATileDataset(
-        args.data, s3_prefix=args.s3_prefix, image_size=args.image_size
-    )
-    model = backbone.load_backbone(
-        args.model, pretrained=args.source == "hub",
-        source=args.source, checkpoint=args.checkpoint, patch_size=args.patch_size,
-    )
-    gh, gw = backbone.grid_shape((args.image_size, args.image_size), patch=args.patch_size)
-    out_dir = Path(args.out)
-    n = len(ds) if args.limit <= 0 else min(args.limit, len(ds))
-    print(f"Running {args.model} over {n} tiles -> {out_dir}")
 
-    if args.k_folds and not args.labels:
-        raise SystemExit("--k-folds needs --labels (the probe trains on the GT rasters)")
-    acc, gt_files, gt_cache = None, {}, {}
-    cv_tiles = [] if args.k_folds else None
+    # ---- check the options BEFORE loading anything slow --------------------------
+    train_w, test_w, cv = args.split
+    if min(train_w, test_w) <= 0 or cv not in (0, 1):
+        raise SystemExit(f"--split must be 'TRAIN TEST CV' with positive ratios and CV 0 or 1, "
+                         f"got {args.split}")
+    cv = int(cv)
+    hidden = parse_hidden(args.mlp_hidden)
+
+    ds = dataset.PCATileDataset(args.data, patch_size=args.patch_size, s3_prefix=args.s3_prefix)
+    n = len(ds) if args.limit <= 0 else min(args.limit, len(ds))
+
+    # ---- ground truth (optional) ------------------------------------------------
+    gt_cache, class_ids = {}, []
     if args.labels:
-        gt_files = metrics.find_label_files(resolve_labels(args.labels))
+        gt_files = metrics.find_label_files(aws.resolve_labels(args.labels))
         if not gt_files:
             raise SystemExit(f"no label files found for --labels {args.labels}")
-        gt_cache = {k: metrics.load_labels(f, args.label_key) for k, f in gt_files.items()}
+        gt_cache = {key: metrics.load_labels(f, args.label_key) for key, f in gt_files.items()}
         class_ids = sorted({int(c) for g in gt_cache.values() for c in np.unique(g) if c > 0})
         if len(class_ids) < 2:
             raise SystemExit(f"need >= 2 labeled classes, found {class_ids}")
-        acc = metrics.MetricsAccumulator(class_ids)
-        print(f"Metrics on: {len(class_ids)} classes {class_ids}, KMeans k={len(class_ids)}")
+    k = args.kmeans_k or (len(class_ids) if class_ids else 2)   # panel clusters: default = #classes
+    if args.road_cluster is not None and not (0 <= args.road_cluster < k):
+        raise SystemExit(f"--road-cluster must be in [0, {k - 1}] for k={k}")
 
+    # ---- model --------------------------------------------------------------------
+    model = backbone.load_backbone(args.model, checkpoint=args.checkpoint, patch_size=args.patch_size)
+    out_dir = Path(args.out)
+    weights = args.checkpoint or "Meta official weights"
+    print(f"Running {args.model} ({weights}) over {n} image(s) -> {out_dir}")
+    if class_ids:
+        print(f"Scoring: {len(class_ids)} classes {class_ids}; head={args.head}; "
+              f"split {train_w:g}:{test_w:g} {'CV' if cv else 'single split'}")
+
+    # ---- per-image loop ------------------------------------------------------------
+    mse = metrics.MseAccumulator()                 # picture-reconstruction error
+    crops, Xs, ys, purities = [], [], [], []       # collected over the labeled images
+    labeled_px_removed = 0                         # labeled pixels lost to border cropping
     for i in range(n):
-        tensor, meta = ds[i]
-        tokens = backbone.patch_features(model, tensor.unsqueeze(0))[0]  # (Np, C)
-        image = dataset.load_tile(meta["path"])                          # (H,W,3) uint8
+        tensor, meta = ds[i]                       # tensor for the model; meta carries the image
+        image, crop = meta["image"], meta["crop"]  # the cropped uint8 picture, and how it was cropped
+        gh, gw = crop.grid                         # patch grid: rows x columns
+        tokens = embed(model, tensor)              # (gh*gw, C): one vector per patch
+        assert tokens.shape[0] == gh * gw, f"{tokens.shape[0]} tokens for a {gh}x{gw} grid"
+
+        # Picture panel: [input | feature-PCA overlay | KMeans mask]
         fg = feature_pca.foreground_patch_mask(image, (gh, gw), thresh=args.bg_threshold)
         comps = feature_pca.feature_pca(tokens, n=3, fg=fg)
         overlay = feature_pca.to_overlay(comps, (gh, gw), image, fg=fg)
-        if args.road_cluster is None and args.kmeans_k > 2:
-            mask = feature_pca.cluster_colormap(tokens, (gh, gw), k=args.kmeans_k, fg=fg)
+        if args.road_cluster is None and k > 2:
+            mask = feature_pca.cluster_colormap(tokens, (gh, gw), k=k, fg=fg)
         else:
-            mask = feature_pca.road_mask(tokens, (gh, gw), road_cluster=args.road_cluster,
-                                         k=args.kmeans_k, fg=fg)
+            mask = feature_pca.road_mask(tokens, (gh, gw), road_cluster=args.road_cluster, k=k, fg=fg)
         feature_pca.save_panel(image, overlay, mask, out_dir / f"{meta['name']}.png")
 
-        if acc is not None:
-            hw = image.shape[:2]
-            valid = image.max(axis=-1) > args.bg_threshold               # real-data pixels
+        if args.labels:
+            valid = image.max(axis=-1) > args.bg_threshold               # pixels with real data
             recon = feature_pca.to_overlay(comps, (gh, gw), image, alpha=1.0, fg=fg)
-            acc.add_reconstruction(recon, image, valid)
-            gt = gt_cache.get(meta["name"], gt_cache.get("*"))
+            mse.add_reconstruction(recon, image, valid)
+
+            gt = gt_cache.get(meta["name"], gt_cache.get("*"))           # this image's label raster
             if gt is None:
-                print(f"  [warn] no label file for tile {meta['name']}; skipped in accuracy")
+                print(f"  [warn] no label file for {meta['name']}; not scored")
             else:
-                clusters = feature_pca.cluster_labels(tokens, (gh, gw), k=acc.k, fg=fg)
-                acc.add_classification(metrics.resize_nearest(clusters, hw),
-                                       metrics.resize_nearest(gt, hw), valid)
-                if cv_tiles is not None:
-                    X, y = metrics.patch_pixel_samples(tokens, gt, (gh, gw), fg, class_ids)
-                    if len(y):
-                        cv_tiles.append((X, y))
+                if gt.shape != (crop.h, crop.w):
+                    raise SystemExit(f"{meta['name']}: label raster {gt.shape} does not match the "
+                                     f"image {(crop.h, crop.w)}; they must cover the same area")
+                gt_c = crop.apply(gt)                                    # same crop as the image
+                labeled_px_removed += int((gt > 0).sum() - (gt_c > 0).sum())
+                labels, purity = tiling.patch_labels(gt_c, args.patch_size, class_ids)
+                crops.append(crop)
+                Xs.append(tokens.cpu().numpy().astype(np.float32))
+                ys.append(labels)
+                purities.append(purity)
         if (i + 1) % 10 == 0 or i + 1 == n:
             print(f"  {i + 1}/{n}")
 
     print(f"Done. Panels in {out_dir}")
-    if acc is not None:
-        s = acc.summary()
-        title = f"{args.model} ({args.source}" + (f": {args.checkpoint}" if args.checkpoint else "") + ")"
-        report = metrics.save_report(s, out_dir, title=title)
-        print(f"OA {s['overall_accuracy']:.4f} | AA {s['average_accuracy']:.4f} | "
-              f"MSE {s['mse']:.5f} (aligned {s['mse_aligned']:.5f}) -> {report}")
+    if not args.labels:
+        return
+    if not Xs:
+        raise SystemExit("none of the images had a label file; nothing to score")
 
-    if cv_tiles is not None:
-        title = f"{args.model} ({args.source}" + (f": {args.checkpoint}" if args.checkpoint else "") + ")"
-        try:
-            # Patches are pooled across tiles; folds clamp to the rarest class count
-            # inside kfold_linear_probe, so cv["n_folds"] reports what actually ran.
-            cv = metrics.kfold_linear_probe(cv_tiles, class_ids, args.k_folds, args.cv_seed)
-        except ValueError as e:
-            print(f"  [warn] linear probe skipped: {e}")
-        else:
-            cv_report = metrics.save_cv_report(
-                cv, out_dir, title=f"Linear-probe {cv['n_folds']}-fold CV — {title}")
-            print(f"CV OA {cv['overall_accuracy']:.4f} ± {cv['oa_std']:.4f} | "
-                  f"AA {cv['average_accuracy']:.4f} ± {cv['aa_std']:.4f} "
-                  f"({cv['n_folds']} folds over {cv['n_tiles']} tiles, "
-                  f"{cv['n_labeled_pixels']:,} labeled px) -> {cv_report}")
+    # ---- split the patches, fit the head, score it ---------------------------------
+    X, y, purity = np.concatenate(Xs), np.concatenate(ys), np.concatenate(purities)
+    try:
+        folds = tiling.make_folds(len(y), train_w, test_w, cv, args.seed)
+        summary = metrics.evaluate_folds(X, y, folds, class_ids, args.head, hidden, args.seed)
+    except ValueError as e:
+        raise SystemExit(f"scoring failed: {e}")
+
+    # Pixels removed by cropping: whatever prepare_hs_benchmarks already removed + what we removed now.
+    prepared = load_prepared_tiling(args.data) if len(crops) == 1 else None
+    info = tiling.summarize_crops(crops, prepared)
+    info["labeled_removed_px"] = labeled_px_removed + (prepared or {}).get("labeled_removed_px", 0)
+
+    labeled = y >= 0
+    summary.update(mse.summary())
+    summary.update({
+        "model": args.model,
+        "weights": weights,
+        "patch_size": args.patch_size,
+        "split": {"train": train_w, "test": test_w, "cv": cv, "seed": args.seed},
+        "patches_total": int(len(y)),
+        "patches_labeled": int(labeled.sum()),
+        "label_purity_mean": float(purity[labeled].mean()),
+        "tiling": info,
+    })
+    title = (f"{args.head} head, " + (f"{summary['n_folds']}-fold CV" if cv else "single split")
+             + f" -- {args.model} ({weights})")
+    report = metrics.save_report(summary, out_dir, title=title)
+    # split.json: enough to rebuild every fold (train = every patch not in that fold's test list)
+    (out_dir / "split.json").write_text(json.dumps({
+        "seed": args.seed, "ratio": [train_w, test_w], "cv": cv, "n_patches": int(len(y)),
+        "grid": list(crops[0].grid) if len(crops) == 1 else None,
+        "test_indices": [te.tolist() for _, te in folds],
+    }))
+
+    spread = lambda m, s: f"{m:.4f}" if s is None else f"{m:.4f} ± {s:.4f}"   # noqa: E731
+    print(f"OA {spread(summary['overall_accuracy'], summary['oa_std'])} | "
+          f"AA {spread(summary['average_accuracy'], summary['aa_std'])} | "
+          f"{summary['n_folds_scored']}/{summary['n_folds']} fold(s) | "
+          f"{summary['n_scored_tiles']:,} test tiles | "
+          f"{info['removed_px']:,} px cropped ({info['removed_pct']:.1f}%) -> {report}")
 
 
 if __name__ == "__main__":

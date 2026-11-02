@@ -1,14 +1,16 @@
 """
-dataset — torch Dataset over the pre-tiled PCA tiles synced from ARL S3.
+dataset — torch Dataset over the PCA tiles (local folder, or synced from ARL S3).
 
-Feeds both variants:
-  - Variant 1 (off-the-shelf inference): iterate all tiles, extract features.
-  - Variant 2 (SSL continued pretraining): train on a subset (see ``split``).
+Feeds the inference script (``scripts/infer.py``) and, through ``find_tiles`` /
+``load_tile``, the SSL bridge (``ssl_dataset.py``).
 
-Tiles are already 14-divisible, DINOv2-ready ``(H, W, 3)`` uint8 images produced
-upstream. The container isn't pinned, so the loader accepts ``.npy`` / ``.npz`` and
-common image formats (``.png`` / ``.jpg`` / ``.tif``). We resize to a /14-multiple
-square, scale to [0, 1], and ImageNet-normalize (DINOv2's expected statistics).
+Tiles are ``(H, W, 3)`` uint8 images. The container isn't pinned, so the loader accepts
+``.npy`` / ``.npz`` and common image formats (``.png`` / ``.jpg`` / ``.tif``).
+
+Each tile reaches DINOv2 at its NATIVE size — there is no resize. The only change is a
+centered crop (see :func:`eodino.tiling.crop_box`) that trims a few border rows/columns
+so height and width are multiples of the patch size, then pixels are scaled to [0, 1]
+and ImageNet-normalized (DINOv2's expected statistics).
 """
 from __future__ import annotations
 
@@ -19,7 +21,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from . import aws, pca_dataset
+from . import aws, pca_dataset, tiling
 
 # DINOv2 was trained with ImageNet normalization.
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -32,8 +34,7 @@ TILE_EXTS = (".npy", ".npz", ".png", ".jpg", ".jpeg", ".tif", ".tiff")
 def load_tile(path: str | Path) -> np.ndarray:
     """Load a tile as an ``(H, W, 3)`` uint8 array, regardless of container.
 
-    Shared by the Dataset, the SSL bridge, and the inference overlay so every
-    consumer reads tiles identically.
+    Shared by the Dataset and the SSL bridge so every consumer reads tiles identically.
     """
     path = Path(path)
     ext = path.suffix.lower()
@@ -60,68 +61,65 @@ def find_tiles(root: str | Path) -> list[Path]:
     return sorted(p for p in root.rglob("*") if p.suffix.lower() in TILE_EXTS)
 
 
-def default_transform(image_size: int = 518):
-    """Resize -> [0,1] -> ImageNet-normalize. ``image_size`` must be /14."""
-    if image_size % 14 != 0:
-        raise ValueError(f"image_size must be divisible by 14, got {image_size}")
-    import torchvision.transforms as T  # lazy
+def default_transform() -> Callable:
+    """``(H, W, 3)`` uint8 array -> ``(3, H, W)`` float tensor: [0,1] scale, then ImageNet-normalize.
 
-    return T.Compose([
-        T.ToTensor(),                                  # HWC uint8 -> CHW float [0,1]
-        T.Resize((image_size, image_size), antialias=True),
-        T.Normalize(IMAGENET_MEAN, IMAGENET_STD),
-    ])
+    Written with plain torch (no torchvision) and with NO resize, so the model sees the
+    scene at its real resolution.
+    """
+    mean = torch.tensor(IMAGENET_MEAN).view(3, 1, 1)
+    std = torch.tensor(IMAGENET_STD).view(3, 1, 1)
+
+    def transform(arr: np.ndarray) -> torch.Tensor:
+        x = torch.from_numpy(arr).permute(2, 0, 1).float() / 255.0   # HWC uint8 -> CHW [0,1]
+        return (x - mean) / std
+
+    return transform
 
 
 class PCATileDataset(Dataset):
-    """Pre-tiled PCA tiles from a local dir, optionally synced from ARL S3.
+    """PCA tiles from a local dir, optionally synced from ARL S3 first.
 
     Parameters
     ----------
-    root        : local dir the tiles live in (or are synced into).
-    s3_prefix   : ARL prefix to mirror if ``root`` has no tiles yet. Defaults to
-                  the configured PCA source (``EODINO_PCA_PREFIX``); pass ``False``
-                  to disable syncing and require tiles already on disk.
-    image_size  : square /14 side fed to DINOv2 (default 518).
-    transform   : override the default preprocessing.
+    root       : local dir the tiles live in (or are synced into).
+    patch_size : the ViT patch size; every tile is center-cropped to a multiple of it.
+    s3_prefix  : S3 prefix to mirror into ``root`` when ``root`` has no tiles yet.
+                 ``None`` (default) uses the configured PCA source
+                 (``EODINO_PCA_PREFIX``); pass ``False`` to never touch S3 and require
+                 tiles already on disk.
+    transform  : override the default preprocessing.
+
+    ``ds[i]`` returns ``(tensor, meta)``. ``meta`` carries the tile's ``name``, ``path``,
+    the cropped uint8 ``image`` (reused for the panels, so the file is read only once)
+    and the :class:`~eodino.tiling.Crop` that says how many border pixels were removed.
     """
 
     def __init__(
         self,
         root: str | Path = "data/pca_tiles",
+        patch_size: int = 14,
         s3_prefix: Optional[str | bool] = None,
-        image_size: int = 518,
         transform: Optional[Callable] = None,
-        aws_cfg: Optional[aws.AwsConfig] = None,
     ):
         self.root = Path(root)
+        self.patch_size = patch_size
+        # Only touch S3 when allowed AND the local folder is still empty.
         if s3_prefix is not False and not find_tiles(self.root):
-            prefix = s3_prefix if isinstance(s3_prefix, str) else pca_dataset.source_uri(aws_cfg)
-            aws.sync_prefix(prefix, self.root, aws_cfg)
+            prefix = s3_prefix if isinstance(s3_prefix, str) else pca_dataset.source_uri()
+            aws.sync_prefix(prefix, self.root)
         self.paths = find_tiles(self.root)
         if not self.paths:
             raise FileNotFoundError(f"no tiles ({', '.join(TILE_EXTS)}) under {self.root}")
-        self.transform = transform or default_transform(image_size)
+        self.transform = transform or default_transform()
 
     def __len__(self) -> int:
         return len(self.paths)
 
     def __getitem__(self, i: int):
         path = self.paths[i]
-        arr = load_tile(path)                    # (H, W, 3) uint8
-        tensor = self.transform(arr)             # (3, S, S) float
-        return tensor, {"path": str(path), "name": path.stem}
-
-
-def split(dataset: PCATileDataset, fraction: float, seed: int = 0):
-    """Deterministically carve a ``fraction`` subset (for SSL pretraining).
-
-    Returns ``(subset, remainder)`` as ``torch.utils.data.Subset`` views.
-    """
-    from torch.utils.data import Subset  # lazy
-
-    n = len(dataset)
-    g = torch.Generator().manual_seed(seed)
-    perm = torch.randperm(n, generator=g).tolist()
-    k = int(round(fraction * n))
-    return Subset(dataset, perm[:k]), Subset(dataset, perm[k:])
+        arr = load_tile(path)                                    # (H, W, 3) uint8
+        crop = tiling.crop_box(arr.shape[0], arr.shape[1], self.patch_size)
+        arr = crop.apply(arr)                                    # trim to a patch multiple
+        tensor = self.transform(arr)                             # (3, H, W) float
+        return tensor, {"path": str(path), "name": path.stem, "image": arr, "crop": crop}

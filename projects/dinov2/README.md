@@ -1,92 +1,114 @@
 # DINOv2 project — eodino pipeline
 
-Road detection on hyperspectral-derived PCA imagery with
+Patch-level classification of hyperspectral-derived PCA imagery with
 [facebookresearch/dinov2](https://github.com/facebookresearch/dinov2) (vendored
-as a submodule under `external/dinov2`). Evaluation is **qualitative** ("road /
-not-road" panels) — there are no labels.
+as a submodule under `external/dinov2`). The DINOv2 backbone stays **frozen**; a small
+head (`mlp`, `logreg` or `kmeans`) is trained on a train share of the image patches and
+scored on the held-out test patches.
 
-## Pipeline
+## Two tracks
 
 ```
-[elsewhere]   hyperspectral → INPUT PCA (bands→3ch) → tile /14   (separate codebase)
-                 └─ publishes pre-tiled, DINOv2-ready PCA tiles ─► ARL GovCloud S3
-[EC2 GPU]     sync tiles to instance disk ─┬─ Variant 1: DINOv2 ViT-L/14 off-the-shelf → panels
-                                           └─ Variant 2: continued SSL pretrain → panels  (A/B compare)
+Track 1 (optional)   SSL pretraining on UNLABELED PCA tiles  ──►  new weights
+                                                                     │
+Track 2              frozen DINOv2 (Meta's weights, or Track 1's) ◄──┘
+                       └─► 1 embedding per patch ─► train / test split (or CV folds)
+                            ─► fit head on train patches ─► score on test patches
+                            ─► metrics.json / metrics.png / split.json per scene
+                            ─► ONE workbook per run  (<run>.xlsx, one sheet per metric)
 ```
 
-This repo **consumes already-tiled PCA data** from an ARL S3 prefix — it does not
-compute the input dimensionality reduction. Treat the PCA prefix as a datasource
-we can pull from at any time. Code lives in `src/eodino/` (see
-`src/eodino/README.md` for the module map).
+A **tile is one patch**: the `--patch-size` × `--patch-size` square (14 for the official
+weights) that DINOv2 turns into one vector. Benchmark scenes are never resized — a few
+border rows/columns are cropped so height and width divide by the patch size
+(Salinas 512×217 → 504×210, 540 tiles, ~5% of pixels removed), and the pixels removed are
+reported in the workbook.
 
-The only PCA in this repo is the **feature PCA** (DINOv2 embeddings→3 comps for
-viz, `feature_pca`) — distinct from the **input PCA** done upstream.
+Code lives in `src/eodino/` (see `src/eodino/README.md` for the module map).
+`LESSON_PLAN.md` walks through every file for beginners.
 
 ## Layout
 | Path | Purpose | Tracked? |
 |------|---------|----------|
 | `external/dinov2/` | Upstream DINOv2 (submodule, pinned) | yes (ref) |
 | `src/eodino/` | Pipeline code | yes |
-| `scripts/` | EC2 entrypoints | yes |
+| `scripts/` | Entrypoints (`infer.py`, `run_benchmark.sh`, …) | yes |
+| `tests/` | Offline tests (no GPU, no weights, no network) | yes |
 | `configs/` | AWS + SSL configs | yes |
-| `data/`, `checkpoints/`, `outputs/` | Tiles / weights / results | no (gitignored) |
+| `REMOVED_CODE.txt` | Everything deleted in the tiling/`--split` cleanup, with reasons | yes |
+| `data/`, `checkpoints/`, `outputs/` | Images / weights / results | no (gitignored) |
 
 ## Environment
-Runs in the `dinov2` conda env (Python 3.12). Install a CUDA 12.8+ PyTorch build,
-then the rest:
+Python 3.12. Install a CUDA 12.8+ PyTorch build, then the rest:
 ```bash
 git submodule update --init --recursive
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
 ```
-Compute runs on an **EC2 GPU instance** — "local dir" in the commands below means
-that instance's scratch disk, not your laptop. A small dev GPU (e.g. RTX PRO
-1000, 8 GB) can do Variant-1 inference on a few tiles; **SSL pretraining
-(Variant 2) needs a larger EC2 GPU** (ViT-L SSL will OOM at 8 GB — lower
-`train.batch_size_per_gpu` or scale up).
+Compute runs on an **EC2 GPU instance** (or any machine with the files — nothing requires
+S3 except the optional pull/push steps). Embedding a whole scene is one forward pass, so GPU
+memory grows with the scene's patch count; the largest scene (Houston18, ~7,000 patches) is
+the one to watch on a 15 GB T4. SSL pretraining needs a larger GPU or a lower
+`train.batch_size_per_gpu`.
 
-## Credentials
-- **ARL (GovCloud):** standard boto3 chain or a named profile via
-  `EODINO_ARL_PROFILE`. Bucket defaults to
-  `s3://xmera-user-663684808208-us-gov-west-1-an/` (`us-gov-west-1`); the
-  pre-tiled PCA source is the `pca_prefix` (`crh6108/pca_tiles/`).
-- All names/regions are overridable via env / `configs/aws.yaml`; no secrets in
-  the repo.
+## Local or AWS
+| Step | Local-only | With ARL S3 |
+|------|-----------|-------------|
+| Images | `--data <folder>` that already holds them | `--s3-prefix s3://…` fills an **empty** `--data` folder |
+| Labels | `--labels <file or folder>` | `--labels s3://…` (downloaded first) |
+| Results | stay in `outputs/<run>/` (`--no-push`) | `push_results.py` → `results/<run>/` |
 
-## Run (on the EC2 run host)
+Credentials: standard boto3 chain, or a named profile via `EODINO_ARL_PROFILE`. Bucket,
+prefix and region are overridable via env / `configs/aws.yaml`; no secrets in the repo.
 
-**0. Smoke test the stack**
+## Run
+
+**One command for a whole experiment** (prepare scenes → score every scene → workbook → push):
 ```bash
-conda run -n dinov2 python scripts/train_one_image.py   # backbone loads + trains
-```
+# Meta's weights staged on disk (the ARL EC2 box is air-gapped), MLP head, 70:30 CV, no upload
+bash scripts/run_benchmark.sh ots_mlp_ps14_v1 \
+    --ckpt checkpoints/dinov2_vitl14_pretrain.pth --no-push
 
-**1. Pull the pre-tiled PCA dataset from ARL S3**
+# Track 1 first: continue SSL on the unlabeled tiles, then score those weights
+bash scripts/run_benchmark.sh ssl_mlp_ps14_v1 --ssl --ckpt checkpoints/dinov2_vitl14_pretrain.pth
+```
+Options: `--head mlp|logreg|kmeans`, `--split "TRAIN TEST CV"`, `--patch N`, `--seed N`,
+`--no-push`, `--push-weights`. See the header of the script.
+
+**Or step by step**
 ```bash
-conda run -n dinov2 python scripts/sync_pca_tiles.py --local data/pca_tiles
-# --list to inspect the source prefix without downloading
-# --s3-prefix s3://.../crh6108/pca_tiles/vN to pull a different dataset version
+python scripts/sync_pca_tiles.py --local data/pca_tiles        # (S3) pull the unlabeled tiles
+python scripts/prepare_hs_benchmarks.py --raw data/hs_raw --out data/hs_bench --patch-size 14
+python scripts/infer.py --data data/hs_bench/Salinas/tiles --labels data/hs_bench/Salinas/labels \
+    --checkpoint checkpoints/dinov2_vitl14_pretrain.pth --head mlp --split 70 30 1 --out outputs/salinas
+python scripts/summarize_trial.py outputs/<run>                # -> outputs/<run>/<run>.xlsx
+python scripts/push_results.py --local outputs/<run> --exclude "*.pth"   # (S3)
 ```
+`--split TRAIN TEST CV`: the first two numbers are the patch ratio (`70 30`); `CV = 1` runs
+cross-validation with `k = round(1 / test share)` folds (70:30 → 3), `CV = 0` does one split.
+Ties in the rounding go to the test side.
 
-**2. Variant 1 — off-the-shelf inference**
+**Smoke test the stack:** `python scripts/train_one_image.py`.
+
+## Tests (offline)
 ```bash
-conda run -n dinov2 python scripts/infer.py \
-    --data data/pca_tiles --model dinov2_vitl14 --source hub \
-    --out outputs/offtheshelf --limit 20
-# infer.py auto-syncs from the configured PCA prefix if --data is empty
+python tests/test_tiling.py      # crop, per-patch labels, split, CV folds
+python tests/test_metrics.py     # the three heads, fold scoring, report
+python tests/test_pipeline.py    # prepare → infer → workbook end to end (tiny stand-in model)
+python tests/test_aws_offline.py # S3 helpers against a fake client — no network
 ```
+They need numpy, scikit-learn, scipy, pillow, matplotlib, torch (CPU is fine), XlsxWriter and
+openpyxl (the last only to read the workbook back). Real S3 access and real DINOv2 weights are
+**not** covered; test those on the EC2 box.
 
-**3. Variant 2 — continued SSL pretraining, then inference**
-```bash
-conda run -n dinov2 python scripts/pretrain_ssl.py \
-    --tiles data/pca_tiles --fraction 0.3 --output outputs/ssl_vitl14 --gpus 1
-conda run -n dinov2 python scripts/infer.py \
-    --data data/pca_tiles --model dinov2_vitl14 --source local \
-    --checkpoint outputs/ssl_vitl14/eval/training_XXXX/teacher_checkpoint.pth \
-    --out outputs/ssl --limit 20
-```
-
-Compare `outputs/offtheshelf/*.png` vs `outputs/ssl/*.png` — each panel is
-`[input | feature-PCA overlay | road mask]`.
+## How to read the results
+- `OA` = share of test patches labeled correctly; `AA` = mean of the per-class recalls.
+- A patch's label is the majority class of its labeled pixels (≥ 50% must be labeled), so
+  mixed patches cap the reachable accuracy; `label_purity_mean` in the workbook shows how much.
+- Scores are **not comparable** with the older per-tile Hungarian OA or the 518×518-resized runs.
+- The encoder sees the whole scene (test patches' pixels, never their labels), and
+  neighbouring patches look alike, so scores are somewhat optimistic. Compare runs against
+  each other rather than against an absolute bar.
 
 ## ARL Bitbucket mirror
 This repo is the source of record. Push a mirror to ARL Bitbucket:

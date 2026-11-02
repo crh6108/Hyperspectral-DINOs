@@ -12,8 +12,8 @@ the same EC2 instance where scripts/infer.py and scripts/pretrain_ssl.py run, so
 DINOv2 reads tiles from fast local disk instead of an S3 GET per access.
 
 Usage (on the EC2 run host):
-  conda run -n dinov2 python scripts/sync_pca_tiles.py            # configured source
-  conda run -n dinov2 python scripts/sync_pca_tiles.py \
+  python scripts/sync_pca_tiles.py            # configured source
+  python scripts/sync_pca_tiles.py \
       --s3-prefix s3://xmera-user-663684808208-us-gov-west-1-an/crh6108/pca_tiles \
       --local data/pca_tiles --list
 
@@ -24,6 +24,7 @@ import argparse
 import sys
 from pathlib import Path
 
+# Make `import eodino` work when this file is run directly (the package lives in ../src).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from eodino import pca_dataset  # noqa: E402
@@ -41,7 +42,7 @@ def parse_args():
 def main():
     args = parse_args()
     print(f"PCA source: {pca_dataset.source_uri()}")
-    if args.list:
+    if args.list:                                # dry run: just show what is there
         uris = pca_dataset.list_tiles()
         for u in uris:
             print(u)

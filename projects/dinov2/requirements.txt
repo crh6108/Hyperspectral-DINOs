@@ -4,18 +4,19 @@
 #   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 #   pip install -r requirements.txt
 
-# --- cloud I/O ---
-boto3>=1.34              # ARL GovCloud S3 (pull pre-tiled PCA tiles / push results)
+# --- cloud I/O (optional: only needed for S3 pulls / pushes) ---
+boto3>=1.34              # ARL GovCloud S3 (pull PCA tiles / label files, push results)
 
 # --- arrays / ML ---
 numpy>=1.26
-scikit-learn>=1.4        # KMeans road_mask (feature_pca)
+scikit-learn>=1.4        # the mlp / logreg / kmeans heads, KMeans picture panels
+scipy>=1.11              # Hungarian cluster->class naming (kmeans head), .mat file loading
 
-# --- imaging / viz ---
-pillow>=10.0             # tile decode, overlay panels
+# --- imaging / viz / reports ---
+pillow>=10.0             # image decode, overlay panels
 matplotlib>=3.8          # metrics.png report (eodino.metrics)
-scipy>=1.11              # Hungarian cluster->class matching, .mat label loading
-tqdm>=4.66
+XlsxWriter>=3.1          # the one results workbook (scripts/summarize_trial.py); pure Python, no
+                         # dependencies. Optional: without it a stacked CSV is written instead.
 
 # torch / torchvision are installed out-of-band (CUDA build) — required by
 # eodino.backbone, eodino.dataset, eodino.feature_pca, and upstream DINOv2.

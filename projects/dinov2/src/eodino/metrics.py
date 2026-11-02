@@ -1,28 +1,34 @@
 """
-metrics — quantitative evaluation of the KMeans segmentation against GT labels.
+metrics — score how well DINOv2 patch embeddings separate the ground-truth classes.
 
-The qualitative pipeline (:mod:`eodino.feature_pca`) has no notion of class
-identity: KMeans cluster IDs are arbitrary and re-drawn per tile. To score it we
+Setup (all decided in :mod:`eodino.tiling` and ``scripts/infer.py``):
+  * a scene is cropped to a whole number of patches; each patch is one TILE with one
+    embedding vector and (when enough of it is labeled) one class label;
+  * the tiles are randomly split into TRAIN and TEST (or into k cross-validation folds);
+  * a small "head" is fitted on the train tiles and asked to label the test tiles.
 
-  1. cluster each tile's foreground patch embeddings into ``k = n_classes`` groups,
-  2. map clusters -> classes with the Hungarian algorithm (maximizes agreement,
-     fit PER TILE because cluster IDs are not consistent across tiles),
-  3. accumulate one confusion matrix over all labeled pixels.
+Three heads are available (``--head``); the DINOv2 backbone itself is never changed:
+  - ``mlp``    : a small neural network (scikit-learn ``MLPClassifier``).  [default]
+  - ``logreg`` : logistic regression, a single linear layer (``LogisticRegression``).
+  - ``kmeans`` : unsupervised KMeans clusters, each named after the class it overlaps most
+                 in the TRAIN tiles (Hungarian matching) -- see :class:`KMeansHead`.
 
-Reported (see :meth:`MetricsAccumulator.summary`):
-  - overall accuracy          : trace(C) / sum(C)
-  - class accuracy            : per-class recall, plus their mean (average accuracy)
-  - confusion matrix          : rows = true class, cols = matched-cluster class
-  - feature-reconstruction MSE: the 3-comp feature PCA (as RGB, upsampled) vs the
-                                input PCA tile, on foreground pixels, in [0,1] units.
+Reported (see :func:`evaluate_folds`):
+  - overall accuracy (OA)  : share of test tiles labeled correctly,
+  - average accuracy (AA)  : mean of the per-class recalls (rare classes count equally),
+  - class accuracy         : per-class recall, pooled over all folds,
+  - confusion matrix       : rows = true class, cols = predicted class, summed over folds,
+  - feature-reconstruction MSE (:class:`MseAccumulator`): the 3-component feature PCA (as
+    RGB, upsampled) compared with the input tile, on foreground pixels, in [0,1] units.
 
-Caveat on the MSE: feature-PCA components have arbitrary sign and order, so they
-are not aligned with the input PCA channels. ``mse`` is the literal comparison;
-``mse_aligned`` first fits the best per-tile affine map recon -> input (least
-squares), which removes that arbitrariness and is the more interpretable number.
+Caveat on the MSE: feature-PCA components have arbitrary sign and order, so they are not
+aligned with the input PCA channels. ``mse`` is the literal comparison; ``mse_aligned``
+first fits the best affine map recon -> input (least squares), which removes that
+arbitrariness and is the more interpretable number.
 
-Hungarian matching is optimistic (it picks the best labeling after seeing GT), so
-treat OA as an upper bound on unsupervised separability, not a deployable score.
+Honesty note: the encoder sees the whole scene (so test tiles' pixels are visible to it as
+context, with no labels), and neighbouring tiles look alike, so scores are somewhat
+optimistic. That is the usual dense-probe protocol; compare runs against each other.
 """
 from __future__ import annotations
 
@@ -33,6 +39,7 @@ from typing import Optional
 import numpy as np
 
 LABEL_EXTS = (".mat", ".npy", ".npz", ".tif", ".tiff", ".png")
+HEADS = ("mlp", "logreg", "kmeans")
 
 
 # --------------------------------------------------------------------------- #
@@ -80,211 +87,209 @@ def find_label_files(labels: str | Path) -> dict[str, Path]:
     return {f.stem: f for f in sorted(p.rglob("*")) if f.suffix.lower() in LABEL_EXTS}
 
 
-def resize_nearest(arr: np.ndarray, hw: tuple[int, int]) -> np.ndarray:
-    """Nearest-neighbour resize of a 2-D label/cluster map (no interpolation)."""
-    h, w = hw
-    ys = np.arange(h) * arr.shape[0] // h
-    xs = np.arange(w) * arr.shape[1] // w
-    return arr[np.ix_(ys, xs)]
-
-
-def patch_gt(gt: np.ndarray, grid_hw: tuple[int, int]) -> np.ndarray:
-    """Pixel GT ``(H, W)`` -> per-patch GT ``(Np,)``, row-major over the grid.
-
-    Nearest-resizes the label raster down to the ``(gh, gw)`` patch grid and
-    flattens it, so the result lines up one-to-one with the ``(gh*gw, C)`` token
-    layout from :func:`eodino.backbone.patch_features`.
-    """
-    return resize_nearest(gt, grid_hw).reshape(-1)
-
-
-def patch_pixel_samples(
-    tokens, gt: np.ndarray, grid_hw: tuple[int, int],
-    fg: np.ndarray, class_ids: list[int],
-) -> tuple[np.ndarray, np.ndarray]:
-    """Per labeled-PIXEL ``(embedding, class)`` samples for the linear probe.
-
-    Each labeled pixel takes the embedding of the patch it falls in (the dense
-    linear-probe convention). Working at pixel — not patch — granularity gives
-    enough samples per class for stratified CV (the benchmark GT has classes only
-    tens of pixels large, i.e. ~1 patch at 14 px/patch) and makes the probe OA
-    directly comparable to the unsupervised OA, which is also scored per pixel.
-
-    Returns ``X (M, C)`` float32 and ``y (M,)`` int64 over pixels that are
-    foreground (via their patch), ``gt > 0``, and ``gt in class_ids``. ``tokens``
-    is the ``(Np, C)`` patch embedding tensor; ``fg`` the ``(Np,)`` patch mask.
-    """
-    tok = tokens.detach().cpu().float().numpy()
-    gh, gw = grid_hw
-    Hg, Wg = gt.shape
-    rr = np.arange(Hg) * gh // Hg                       # pixel row -> patch row
-    cc = np.arange(Wg) * gw // Wg                       # pixel col -> patch col
-    pidx = rr[:, None] * gw + cc[None, :]               # (Hg, Wg) patch index/pixel
-    pix_fg = fg.reshape(gh, gw)[rr[:, None], cc[None, :]]
-    keep = pix_fg & (gt > 0) & np.isin(gt, class_ids)
-    if not keep.any():
-        return np.empty((0, tok.shape[1]), np.float32), np.empty((0,), np.int64)
-    return tok[pidx[keep]].astype(np.float32), gt[keep].astype(np.int64)
-
-
 # --------------------------------------------------------------------------- #
-# Accumulator
+# Reconstruction MSE (no labels needed)
 # --------------------------------------------------------------------------- #
-class MetricsAccumulator:
-    def __init__(self, class_ids: list[int]):
-        self.class_ids = sorted(class_ids)
-        self._idx = {c: i for i, c in enumerate(self.class_ids)}
-        n = len(self.class_ids)
-        self.confusion = np.zeros((n, n), dtype=np.int64)
-        self.n_tiles = 0
-        self._sse = self._sse_aligned = 0.0
-        self._n_mse = 0
+class MseAccumulator:
+    """Running feature-reconstruction error, summed over every image it is shown."""
 
-    @property
-    def k(self) -> int:
-        return len(self.class_ids)
-
-    def add_classification(self, pred: np.ndarray, gt: np.ndarray, valid: np.ndarray) -> None:
-        """``pred`` cluster map (-1 = none), ``gt`` labels, ``valid`` extra pixel mask.
-
-        All three are ``(H, W)``. Only pixels with ``gt > 0``, a cluster, and
-        ``valid`` are scored. GT values outside ``class_ids`` are ignored.
-        """
-        keep = valid & (pred >= 0) & (gt > 0) & np.isin(gt, self.class_ids)
-        if not keep.any():
-            return
-        lut = np.full(int(gt.max()) + 1, -1, dtype=np.int64)
-        for c, i in self._idx.items():
-            if c < lut.size:
-                lut[c] = i
-        g, p = lut[gt[keep]], pred[keep]
-        cont = np.bincount(g * self.k + p, minlength=self.k * self.k).reshape(self.k, self.k)
-        from scipy.optimize import linear_sum_assignment  # lazy
-        rows, cols = linear_sum_assignment(-cont)       # cluster `cols[i]` -> class `rows[i]`
-        for r, c in zip(rows, cols):
-            self.confusion[:, r] += cont[:, c]
-        # clusters left unmatched (k > n_classes) are wrong by definition: no class column
-        self.n_tiles += 1
+    def __init__(self):
+        self._sse = self._sse_aligned = 0.0   # sums of squared errors
+        self._n = 0                           # number of values compared
 
     def add_reconstruction(self, recon: np.ndarray, image: np.ndarray, valid: np.ndarray) -> None:
-        """``recon``/``image``: ``(H,W,3)`` uint8; ``valid``: ``(H,W)`` bool."""
+        """``recon``/``image``: ``(H,W,3)`` uint8; ``valid``: ``(H,W)`` bool (real data)."""
         if not valid.any():
             return
-        r = recon[valid].astype(np.float64) / 255.0
+        r = recon[valid].astype(np.float64) / 255.0       # (n_pixels, 3) in [0, 1]
         t = image[valid].astype(np.float64) / 255.0
         self._sse += float(((r - t) ** 2).sum())
+        # Best affine map recon -> image (least squares), to undo arbitrary PC sign/order.
         A = np.concatenate([r, np.ones((len(r), 1))], axis=1)
         coef, *_ = np.linalg.lstsq(A, t, rcond=None)
         self._sse_aligned += float(((A @ coef - t) ** 2).sum())
-        self._n_mse += t.size
+        self._n += t.size
 
     def summary(self) -> dict:
-        c = self.confusion
-        support = c.sum(axis=1)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            cls_acc = np.where(support > 0, np.diag(c) / support, np.nan)
-        total = c.sum()
-        return {
-            "overall_accuracy": float(np.trace(c) / total) if total else float("nan"),
-            "average_accuracy": float(np.nanmean(cls_acc)) if total else float("nan"),
-            "class_ids": self.class_ids,
-            "class_accuracy": [None if np.isnan(a) else float(a) for a in cls_acc],
-            "class_support": support.tolist(),
-            "confusion_matrix": c.tolist(),
-            "mse": self._sse / self._n_mse if self._n_mse else float("nan"),
-            "mse_aligned": self._sse_aligned / self._n_mse if self._n_mse else float("nan"),
-            "n_tiles": self.n_tiles,
-            "n_labeled_pixels": int(total),
-        }
+        nan = float("nan")
+        return {"mse": self._sse / self._n if self._n else nan,
+                "mse_aligned": self._sse_aligned / self._n if self._n else nan}
 
 
 # --------------------------------------------------------------------------- #
-# Supervised linear probe (pooled-patch k-fold cross-validation)
+# Heads: what gets trained on the train tiles
 # --------------------------------------------------------------------------- #
-def kfold_linear_probe(
-    tiles: list[tuple[np.ndarray, np.ndarray]],
+class KMeansHead:
+    """KMeans used as a classifier, so it can be scored on held-out tiles like the others.
+
+    ``fit``     : cluster the TRAIN embeddings into ``n_clusters`` groups, then name each
+                  cluster after a class using only the TRAIN labels (Hungarian matching:
+                  the one-to-one pairing of clusters and classes with the most overlap).
+                  A cluster left without a partner takes the class it overlaps most.
+    ``predict`` : assign each test embedding to its nearest cluster, then output that
+                  cluster's class. The test labels are never used to name clusters, so
+                  unlike matching on the test data this is a fair score.
+    """
+
+    def __init__(self, n_clusters: int, seed: int = 0):
+        self.n_clusters = n_clusters
+        self.seed = seed
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "KMeansHead":
+        from scipy.optimize import linear_sum_assignment  # lazy
+        from sklearn.cluster import KMeans                # lazy
+
+        classes = np.unique(y)                                       # classes seen in train
+        k = min(self.n_clusters, len(X))
+        self.km_ = KMeans(n_clusters=k, n_init=10, random_state=self.seed).fit(X)
+        cls_idx = np.searchsorted(classes, y)                        # class -> 0..n_classes-1
+        overlap = np.zeros((k, len(classes)), dtype=np.int64)        # overlap[c, j] = train
+        np.add.at(overlap, (self.km_.labels_, cls_idx), 1)           # patches in cluster c with class j
+        # Default: each cluster takes its most-overlapping class (the most common class
+        # overall if the cluster is empty) ...
+        most_common = np.bincount(cls_idx).argmax()
+        best = np.where(overlap.sum(axis=1) > 0, overlap.argmax(axis=1), most_common)
+        # ... then the Hungarian pairing overrides it with the best one-to-one assignment.
+        rows, cols = linear_sum_assignment(-overlap)
+        best[rows] = cols
+        self.cluster_to_class_ = classes[best]                       # back to real class ids
+        return self
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        return self.cluster_to_class_[self.km_.predict(X)]
+
+
+def build_head(name: str, n_classes: int, hidden: tuple[int, ...] = (512, 128), seed: int = 0):
+    """A fresh, untrained head plus whether its inputs should be standardized first.
+
+    Returns ``(estimator, scale_inputs)``. A new object is built for every fold so no fold
+    can reuse what another fold learned. The MLP and logistic regression need scaled
+    inputs; KMeans is run on the raw embeddings, as the project's KMeans baseline always was.
+    """
+    if name == "mlp":
+        from sklearn.neural_network import MLPClassifier        # lazy
+        # hidden layers + scikit-learn's softmax output layer over the classes
+        return MLPClassifier(hidden_layer_sizes=tuple(hidden), max_iter=1000, random_state=seed), True
+    if name == "logreg":
+        from sklearn.linear_model import LogisticRegression     # lazy
+        return LogisticRegression(max_iter=1000), True
+    if name == "kmeans":
+        return KMeansHead(n_clusters=n_classes, seed=seed), False
+    raise ValueError(f"unknown head {name!r}; choose from {HEADS}")
+
+
+# --------------------------------------------------------------------------- #
+# Train / test scoring
+# --------------------------------------------------------------------------- #
+def _accuracies(cm: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """From a confusion matrix: per-class recall, overall accuracy, average accuracy."""
+    support = cm.sum(axis=1)                                       # true tiles per class
+    with np.errstate(invalid="ignore", divide="ignore"):           # 0/0 -> nan (class absent)
+        per_class = np.where(support > 0, np.diag(cm) / support, np.nan)
+    total = cm.sum()
+    oa = float(np.trace(cm) / total) if total else float("nan")
+    aa = float(np.nanmean(per_class)) if total else float("nan")
+    return per_class, oa, aa
+
+
+def evaluate_folds(
+    X: np.ndarray,
+    y: np.ndarray,
+    folds: list[tuple[np.ndarray, np.ndarray]],
     class_ids: list[int],
-    n_folds: int = 10,
+    head: str = "mlp",
+    hidden: tuple[int, ...] = (512, 128),
     seed: int = 0,
 ) -> dict:
-    """Pooled k-fold CV of a LogisticRegression probe on labeled-pixel samples.
+    """Train the head on each fold's train tiles and score it on that fold's test tiles.
 
-    ``tiles`` is one ``(X, y)`` pair per labeled tile from
-    :func:`patch_pixel_samples`: ``X`` the per-labeled-pixel embeddings ``(M, C)``
-    float, ``y`` their GT class ids ``(M,)`` int. All tiles' samples are POOLED,
-    then ``StratifiedKFold`` folds over pixels so every fold sees every class (the
-    benchmark tiles are spatially contiguous crops with largely disjoint class sets,
-    so holding out whole tiles tests classes the probe never trained on and scores
-    ~0 — pooling fixes that). This trades a mild within-tile spatial leakage for a
-    usable score; it is still a far more honest estimate than the unsupervised
-    Hungarian OA, which sees the GT before labeling.
+    ``X`` is ``(N, C)``: one embedding per tile of the scene (ALL tiles, in row-major grid
+    order). ``y`` is ``(N,)``: that tile's class id, or ``-1`` when unlabeled. ``folds`` is
+    a list of ``(train_idx, test_idx)`` index arrays over the N tiles (from
+    :func:`eodino.tiling.make_folds`). Only labeled tiles are used to train or to score.
 
-    Returns a summary dict shaped like :meth:`MetricsAccumulator.summary` (so
-    :func:`save_cv_report` can reuse the figure layout), plus CV fields:
-    ``oa_std``/``aa_std`` and ``per_fold``. The probe emits real class ids, so the
-    confusion matrix rows/cols are classes directly (no cluster matching).
+    For every fold: standardize on the train tiles (when the head needs it), fit a fresh
+    head, predict the test tiles, count a confusion matrix, and record that fold's OA / AA
+    plus how many tiles landed on each side. A fold whose train side has fewer than two
+    classes cannot be fitted and is recorded as skipped.
+
+    Returns a JSON-friendly summary: OA / AA as the mean over scored folds (``*_std`` is
+    ``None`` with a single fold), per-class recall and the confusion matrix pooled over
+    folds, and one ``per_fold`` record per fold.
     """
-    from sklearn.linear_model import LogisticRegression   # lazy
-    from sklearn.model_selection import StratifiedKFold
-    from sklearn.preprocessing import StandardScaler
+    from sklearn.preprocessing import StandardScaler   # lazy
 
-    class_ids = sorted(class_ids)
+    class_ids = sorted(int(c) for c in class_ids)
     k = len(class_ids)
-    idx_of = {c: i for i, c in enumerate(class_ids)}
-    n_tiles = len(tiles)
+    # class id -> row/column number in the confusion matrix (ids like 3, 7, 12 -> 0, 1, 2)
+    lut = np.full(max(class_ids) + 1, -1, dtype=np.int64)
+    lut[class_ids] = np.arange(k)
 
-    X = np.concatenate([t[0] for t in tiles])            # (N, C) pooled pixel samples
-    y = np.concatenate([t[1] for t in tiles])            # (N,)
-    # Stratified folds need >= n_folds samples of each present class; clamp folds to
-    # the smallest class count so every fold can hold out one of each.
-    present = np.array([c for c in class_ids if (y == c).any()])
-    min_count = int(min((y == c).sum() for c in present)) if present.size else 0
-    if present.size < 2 or min_count < 2:
-        raise ValueError(f"need >= 2 classes with >= 2 labeled patches each; "
-                         f"got {present.size} classes, rarest has {min_count}")
-    n_folds = max(2, min(n_folds, min_count))
+    labeled = y >= 0
+    if labeled.sum() < 2 or np.unique(y[labeled]).size < 2:
+        raise ValueError(f"need >= 2 classes among labeled tiles; got "
+                         f"{np.unique(y[labeled]).size} classes in {int(labeled.sum())} tiles")
 
-    confusion = np.zeros((k, k), dtype=np.int64)
+    confusion = np.zeros((k, k), dtype=np.int64)       # pooled over folds
     per_fold, oas, aas = [], [], []
-    skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
-    for tr_idx, te_idx in skf.split(X, y):
-        scaler = StandardScaler().fit(X[tr_idx])
-        clf = LogisticRegression(max_iter=1000)
-        clf.fit(scaler.transform(X[tr_idx]), y[tr_idx])
-        pred = clf.predict(scaler.transform(X[te_idx]))
+    for n, (tr_all, te_all) in enumerate(folds, start=1):
+        tr = tr_all[labeled[tr_all]]                   # labeled tiles on each side
+        te = te_all[labeled[te_all]]
+        rec = {
+            "fold": n,
+            "train_tiles": int(len(tr_all)), "test_tiles": int(len(te_all)),
+            "labeled_train": int(len(tr)), "labeled_test": int(len(te)),
+            "missing_in_train": [c for c in class_ids if not (y[tr] == c).any()],
+            "missing_in_test": [c for c in class_ids if not (y[te] == c).any()],
+            "oa": None, "aa": None, "skipped": None,
+        }
+        if np.unique(y[tr]).size < 2:
+            rec["skipped"] = "fewer than 2 classes among labeled train tiles"
+        elif len(te) == 0:
+            rec["skipped"] = "no labeled test tiles"
+        if rec["skipped"]:
+            per_fold.append(rec)
+            continue
 
-        g = np.array([idx_of[int(c)] for c in y[te_idx]])
-        p = np.array([idx_of[int(c)] for c in pred])
+        clf, scale = build_head(head, k, hidden, seed)
+        Xtr, Xte = X[tr], X[te]
+        if scale:                                      # fit the scaler on TRAIN only
+            scaler = StandardScaler().fit(Xtr)
+            Xtr, Xte = scaler.transform(Xtr), scaler.transform(Xte)
+        clf.fit(Xtr, y[tr])
+        pred = clf.predict(Xte)
+
+        # Count (true, predicted) pairs: pair (g, p) becomes the single number g*k + p,
+        # np.bincount counts each number, and reshape turns the counts into a k x k table.
+        g, p = lut[y[te]], lut[pred]
         cm = np.bincount(g * k + p, minlength=k * k).reshape(k, k)
         confusion += cm
+        _, rec["oa"], rec["aa"] = _accuracies(cm)
+        oas.append(rec["oa"])
+        aas.append(rec["aa"])
+        per_fold.append(rec)
 
-        support = cm.sum(axis=1)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            cls_acc = np.where(support > 0, np.diag(cm) / support, np.nan)
-        total = cm.sum()
-        oa = float(np.trace(cm) / total) if total else float("nan")
-        aa = float(np.nanmean(cls_acc)) if total else float("nan")
-        oas.append(oa)
-        aas.append(aa)
-        per_fold.append({"oa": oa, "aa": aa, "n_test_px": int(total)})
+    if not oas:
+        raise ValueError("no fold could be scored (every fold was skipped); see per-fold reasons: "
+                         + "; ".join(f"fold {r['fold']}: {r['skipped']}" for r in per_fold))
 
+    per_class, _, _ = _accuracies(confusion)
     support = confusion.sum(axis=1)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        cls_acc = np.where(support > 0, np.diag(confusion) / support, np.nan)
+    multi = len(oas) > 1
     return {
+        "classifier": head,
         "overall_accuracy": float(np.mean(oas)),
         "average_accuracy": float(np.nanmean(aas)),
-        "oa_std": float(np.std(oas)),
-        "aa_std": float(np.nanstd(aas)),
+        "oa_std": float(np.std(oas)) if multi else None,
+        "aa_std": float(np.nanstd(aas)) if multi else None,
         "per_fold": per_fold,
+        "n_folds": len(folds),
+        "n_folds_scored": len(oas),
         "class_ids": class_ids,
-        "class_accuracy": [None if np.isnan(a) else float(a) for a in cls_acc],
+        "class_accuracy": [None if np.isnan(a) else float(a) for a in per_class],
         "class_support": support.tolist(),
         "confusion_matrix": confusion.tolist(),
-        "n_folds": n_folds,
-        "n_tiles": n_tiles,
-        "n_labeled_pixels": int(confusion.sum()),
-        "classifier": "logreg",
+        "n_scored_tiles": int(confusion.sum()),
     }
 
 
@@ -297,10 +302,15 @@ _BLUE = "#2a78d6"
 _SEQ = ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5", "#256abf", "#184f95", "#0d366b"]
 
 
+def _pm(mean: float, std: Optional[float]) -> str:
+    """'71.2% ± 1.3%' (or just '71.2%' when there is no spread, i.e. a single fold)."""
+    return f"{mean:.1%}" if std is None else f"{mean:.1%} ± {std:.1%}"
+
+
 def save_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
-    """Write ``metrics.png`` (standalone figure) and ``metrics.json`` into ``out_dir``."""
+    """Write ``metrics.json`` (the full summary) and ``metrics.png`` (one-page figure)."""
     import matplotlib
-    matplotlib.use("Agg")
+    matplotlib.use("Agg")                       # draw to files; no window needed
     import matplotlib.pyplot as plt
     from matplotlib.colors import LinearSegmentedColormap
 
@@ -312,119 +322,27 @@ def save_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
     n = len(ids)
     conf = np.array(summary["confusion_matrix"], dtype=float)
     rowsum = conf.sum(axis=1, keepdims=True)
-    norm = np.divide(conf, rowsum, out=np.zeros_like(conf), where=rowsum > 0)
+    norm = np.divide(conf, rowsum, out=np.zeros_like(conf), where=rowsum > 0)   # rows sum to 1
     acc = np.array([np.nan if a is None else a for a in summary["class_accuracy"]])
     labels = [str(i) for i in ids]
+    folds = summary["n_folds"]
+    split = "1 split" if folds == 1 else f"{folds}-fold CV"
 
     fig = plt.figure(figsize=(13, 6.6), facecolor=_SURFACE)
     gs = fig.add_gridspec(2, 2, height_ratios=[0.16, 1], width_ratios=[1.15, 1],
                           left=0.06, right=0.97, top=0.93, bottom=0.10, hspace=0.30, wspace=0.28)
-    fig.suptitle(title or "Segmentation metrics", x=0.06, y=0.985, ha="left",
+    fig.suptitle(title or "Patch-classification metrics", x=0.06, y=0.985, ha="left",
                  fontsize=13, color=_INK, fontweight="bold")
 
     # headline figures -------------------------------------------------------
     ax = fig.add_subplot(gs[0, :])
     ax.axis("off")
     kpis = [
-        ("Overall accuracy", f"{summary['overall_accuracy']:.1%}"),
-        ("Average class accuracy", f"{summary['average_accuracy']:.1%}"),
-        ("Feature-recon MSE", f"{summary['mse']:.4f}"),
-        ("MSE (affine-aligned)", f"{summary['mse_aligned']:.4f}"),
-        ("Scored", f"{summary['n_labeled_pixels']:,} px / {summary['n_tiles']} tiles"),
-    ]
-    for j, (name, val) in enumerate(kpis):
-        x = j / len(kpis)
-        ax.text(x, 0.95, val, transform=ax.transAxes, fontsize=16, color=_INK,
-                fontweight="bold", va="top")
-        ax.text(x, 0.20, name, transform=ax.transAxes, fontsize=9.5, color=_INK2, va="top")
-
-    # confusion matrix (row-normalized colour; counts in the JSON) -------------
-    ax = fig.add_subplot(gs[1, 0], facecolor=_SURFACE)
-    cmap = LinearSegmentedColormap.from_list("seq_blue", _SEQ)
-    ax.imshow(norm, cmap=cmap, vmin=0, vmax=1, aspect="equal")
-    ax.set_xticks(range(n), labels)
-    ax.set_yticks(range(n), labels)
-    ax.set_xlabel("Predicted class (Hungarian-matched cluster)", color=_INK2, fontsize=9.5)
-    ax.set_ylabel("True class", color=_INK2, fontsize=9.5)
-    ax.set_title("Confusion matrix (share of each true class)", loc="left",
-                 color=_INK, fontsize=11)
-    ax.tick_params(colors=_INK2, length=0, labelsize=8.5)
-    for s in ax.spines.values():
-        s.set_visible(False)
-    if n <= 12:
-        for i in range(n):
-            for j in range(n):
-                if norm[i, j] >= 0.005:
-                    ax.text(j, i, f"{norm[i, j]:.0%}", ha="center", va="center", fontsize=8,
-                            color="white" if norm[i, j] > 0.5 else _INK)
-
-    # per-class accuracy --------------------------------------------------------
-    ax = fig.add_subplot(gs[1, 1], facecolor=_SURFACE)
-    y = np.arange(n)
-    ax.barh(y, np.nan_to_num(acc), height=0.6, color=_BLUE)
-    ax.set_yticks(y, [f"{l}  (n={s:,})" for l, s in zip(labels, summary["class_support"])])
-    ax.invert_yaxis()
-    ax.set_xlim(0, 1.12)
-    ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0], ["0%", "25%", "50%", "75%", "100%"])
-    ax.axvline(summary["overall_accuracy"], color=_INK2, lw=1, ls=(0, (4, 3)))
-    ax.text(summary["overall_accuracy"], -0.75, "overall", color=_INK2, fontsize=8,
-            ha="center", va="bottom")
-    ax.set_title("Class accuracy (recall)", loc="left", color=_INK, fontsize=11)
-    ax.tick_params(colors=_INK2, length=0, labelsize=8.5)
-    ax.grid(axis="x", color=_GRID, lw=0.8)
-    ax.set_axisbelow(True)
-    for s in ax.spines.values():
-        s.set_visible(False)
-    for yi, a in zip(y, acc):
-        ax.text((0 if np.isnan(a) else a) + 0.015, yi, "no samples" if np.isnan(a) else f"{a:.0%}",
-                va="center", fontsize=8.5, color=_INK2)
-
-    path = out / "metrics.png"
-    fig.savefig(path, dpi=160, facecolor=_SURFACE)
-    plt.close(fig)
-    return path
-
-
-def save_cv_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
-    """Write ``cv_metrics.json`` + ``cv_metrics.png`` for the k-fold probe summary.
-
-    Reuses the :func:`save_report` palette and the confusion-matrix / per-class-bar
-    layout, with the KPI row carrying mean±std OA/AA and a per-fold OA strip in
-    place of the reconstruction-MSE figures (the probe has no reconstruction).
-    """
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.colors import LinearSegmentedColormap
-
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "cv_metrics.json").write_text(json.dumps(summary, indent=2))
-
-    ids = summary["class_ids"]
-    n = len(ids)
-    conf = np.array(summary["confusion_matrix"], dtype=float)
-    rowsum = conf.sum(axis=1, keepdims=True)
-    norm = np.divide(conf, rowsum, out=np.zeros_like(conf), where=rowsum > 0)
-    acc = np.array([np.nan if a is None else a for a in summary["class_accuracy"]])
-    labels = [str(i) for i in ids]
-
-    fig = plt.figure(figsize=(13, 6.6), facecolor=_SURFACE)
-    gs = fig.add_gridspec(2, 2, height_ratios=[0.16, 1], width_ratios=[1.15, 1],
-                          left=0.06, right=0.97, top=0.93, bottom=0.10, hspace=0.30, wspace=0.28)
-    fig.suptitle(title or "Linear-probe k-fold CV", x=0.06, y=0.985, ha="left",
-                 fontsize=13, color=_INK, fontweight="bold")
-
-    # headline figures -------------------------------------------------------
-    ax = fig.add_subplot(gs[0, :])
-    ax.axis("off")
-    folds = summary["per_fold"]
-    kpis = [
-        ("Overall accuracy", f"{summary['overall_accuracy']:.1%} ± {summary['oa_std']:.1%}"),
-        ("Average class accuracy", f"{summary['average_accuracy']:.1%} ± {summary['aa_std']:.1%}"),
-        ("Folds", f"{summary['n_folds']} (per-tile, held out)"),
-        ("Classifier", summary.get("classifier", "logreg")),
-        ("Scored", f"{summary['n_labeled_pixels']:,} px / {summary['n_tiles']} tiles"),
+        ("Overall accuracy", _pm(summary["overall_accuracy"], summary.get("oa_std"))),
+        ("Average class accuracy", _pm(summary["average_accuracy"], summary.get("aa_std"))),
+        ("Head / evaluation", f"{summary['classifier']} / {split}"),
+        ("Test tiles scored", f"{summary['n_scored_tiles']:,}"),
+        ("Feature-recon MSE (aligned)", f"{summary['mse_aligned']:.4f}"),
     ]
     for j, (name, val) in enumerate(kpis):
         x = j / len(kpis)
@@ -438,14 +356,14 @@ def save_cv_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
     ax.imshow(norm, cmap=cmap, vmin=0, vmax=1, aspect="equal")
     ax.set_xticks(range(n), labels)
     ax.set_yticks(range(n), labels)
-    ax.set_xlabel("Predicted class (probe)", color=_INK2, fontsize=9.5)
+    ax.set_xlabel(f"Predicted class ({summary['classifier']} head)", color=_INK2, fontsize=9.5)
     ax.set_ylabel("True class", color=_INK2, fontsize=9.5)
     ax.set_title("Confusion matrix (share of each true class)", loc="left",
                  color=_INK, fontsize=11)
     ax.tick_params(colors=_INK2, length=0, labelsize=8.5)
     for s in ax.spines.values():
         s.set_visible(False)
-    if n <= 12:
+    if n <= 12:                                 # print the percentages when they fit
         for i in range(n):
             for j in range(n):
                 if norm[i, j] >= 0.005:
@@ -463,7 +381,8 @@ def save_cv_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
     ax.axvline(summary["overall_accuracy"], color=_INK2, lw=1, ls=(0, (4, 3)))
     ax.text(summary["overall_accuracy"], -0.75, "overall", color=_INK2, fontsize=8,
             ha="center", va="bottom")
-    ax.set_title("Class accuracy (recall, pooled over folds)", loc="left", color=_INK, fontsize=11)
+    ax.set_title("Class accuracy (recall" + (", pooled over folds)" if folds > 1 else ")"),
+                 loc="left", color=_INK, fontsize=11)
     ax.tick_params(colors=_INK2, length=0, labelsize=8.5)
     ax.grid(axis="x", color=_GRID, lw=0.8)
     ax.set_axisbelow(True)
@@ -473,7 +392,7 @@ def save_cv_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
         ax.text((0 if np.isnan(a) else a) + 0.015, yi, "no samples" if np.isnan(a) else f"{a:.0%}",
                 va="center", fontsize=8.5, color=_INK2)
 
-    path = out / "cv_metrics.png"
+    path = out / "metrics.png"
     fig.savefig(path, dpi=160, facecolor=_SURFACE)
     plt.close(fig)
     return path
