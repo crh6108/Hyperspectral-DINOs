@@ -16,8 +16,14 @@
 #   # Track 1 first: continue SSL on the unlabeled PCA tiles, then score those weights
 #   bash scripts/run_benchmark.sh ssl_mlp_ps14_v1 --ssl --ckpt checkpoints/dinov2_vitl14_pretrain.pth
 #
+#   # Track 1 from RANDOM weights (Meta's weights never loaded), then score those weights
+#   bash scripts/run_benchmark.sh scratch_mlp_ps14_v1 --scratch
+#
 # Options (all optional)
-#   --head mlp|logreg|kmeans   what is trained on the train patches      (default mlp)
+#   --head mlp|logreg|kmeans|road   what is trained on the train patches (default mlp).
+#                              road = tiny 2-unit MLP on the road-detection subset (see above):
+#                              scored as usual, plus per-scene road_pred.png / road_gt.png /
+#                              road_compare.png (binary road mask vs ground truth)
 #   --split "TRAIN TEST CV"    patch ratio + 1 for CV / 0 for one split  (default "70 30 1")
 #   --patch N                  DINOv2 patch size = tile size in pixels   (default 14)
 #   --ckpt FILE                local weights. Omit to download Meta's weights (needs internet;
@@ -25,7 +31,11 @@
 #                              With --ssl this is the weights the SSL run starts from.
 #   --ssl                      run SSL pretraining on data/pca_tiles first; the result
 #                              (outputs/<run_name>/model_final.rank_0.pth) is then scored
-#   --seed N                   split seed                                (default 0)
+#   --scratch                  like --ssl, but the SSL run starts from RANDOM weights and uses
+#                              the long schedule in configs/ssl_scratch_vitl14.yaml. Cannot be
+#                              combined with --ckpt. Scoring is unchanged: the new backbone is
+#                              frozen and the head is trained on its embeddings as usual.
+#   --seed N                  split seed                                (default 0)
 #   --no-push                  keep everything local (no S3 upload)
 #   --push-weights             also upload the SSL weights to weights/<run_name>
 #
@@ -39,7 +49,7 @@ NAME=${1:?usage: run_benchmark.sh <run_name> [options]   (see the header of this
 shift
 
 # ---- defaults, then options --------------------------------------------------------
-HEAD=mlp; SPLIT="70 30 1"; PATCH=14; CKPT=""; SSL=0; SEED=0; PUSH=1; PUSH_WEIGHTS=0
+HEAD=mlp; SPLIT="70 30 1"; PATCH=14; CKPT=""; SSL=0; SCRATCH=0; SEED=0; PUSH=1; PUSH_WEIGHTS=0
 SSL_BATCH=${SSL_BATCH:-8}            # per-GPU SSL batch; the config's 16 runs out of memory on a 15 GB T4
 NOGT_K=${NOGT_K:-13}                 # picture clusters for a scene with no labels (KSC's published class count)
 PY=${PY:-.venv/bin/python}           # python to use; override with PY=python
@@ -51,22 +61,41 @@ while [ $# -gt 0 ]; do
     --ckpt)         CKPT=$2; shift 2 ;;
     --seed)         SEED=$2; shift 2 ;;
     --ssl)          SSL=1; shift ;;
+    --scratch)      SSL=1; SCRATCH=1; shift ;;        # scratch is SSL, from random weights
     --no-push)      PUSH=0; shift ;;
     --push-weights) PUSH_WEIGHTS=1; shift ;;
     *) echo "unknown option: $1 (see the header of this file)"; exit 2 ;;
   esac
 done
+if [ "$SCRATCH" = 1 ] && [ -n "$CKPT" ]; then            # contradictory: check before anything slow runs
+  echo "--scratch trains from random weights, so it cannot take --ckpt (drop one; --ssl --ckpt warm-starts instead)"
+  exit 2
+fi
 OUT=outputs/$NAME                    # everything for this run lands here
 
 # ---- 1. prepare the scenes (crop to whole patches; writes tiling.json) --------------
+# --head road: the road-detection subset (configs/HS-SingleScene-RoadDet.txt) is fetched from
+# S3 HS-SingleScene/ and prepared into its own folders; each scene also gets binary road masks.
+RAW=data/hs_raw; BENCH=data/hs_bench; ROAD_SUBSET=configs/HS-SingleScene-RoadDet.txt
+prep_arg=()
+if [ "$HEAD" = road ]; then
+  RAW=data/hs_raw_road; BENCH=data/hs_bench_road; prep_arg=(--road-subset "$ROAD_SUBSET")
+  echo "=== [$NAME] fetch road subset from S3 -> $RAW $(date +%T) ==="
+  $PY scripts/fetch_road_scenes.py --subset "$ROAD_SUBSET" --out "$RAW" || exit 1
+fi
 echo "=== [$NAME] prepare HS benchmarks, patch $PATCH $(date +%T) ==="
-$PY scripts/prepare_hs_benchmarks.py --raw data/hs_raw --out data/hs_bench --patch-size "$PATCH" || exit 1
+$PY scripts/prepare_hs_benchmarks.py --raw "$RAW" --out "$BENCH" --patch-size "$PATCH" "${prep_arg[@]}" || exit 1
 
 # ---- 2. optional Track 1: SSL on UNLABELED tiles ---------------------------------------
 if [ "$SSL" = 1 ]; then
-  echo "=== [$NAME] SSL pretrain on data/pca_tiles (patch $PATCH) $(date +%T) ==="
   weights_arg=()
-  [ -n "$CKPT" ] && weights_arg=(--local-weights "$CKPT")
+  if [ "$SCRATCH" = 1 ]; then
+    echo "=== [$NAME] SSL pretrain FROM SCRATCH (random init) on data/pca_tiles (patch $PATCH) $(date +%T) ==="
+    weights_arg=(--from-scratch)
+  else
+    echo "=== [$NAME] SSL pretrain on data/pca_tiles (patch $PATCH) $(date +%T) ==="
+    [ -n "$CKPT" ] && weights_arg=(--local-weights "$CKPT")
+  fi
   $PY scripts/pretrain_ssl.py --tiles data/pca_tiles --fraction 1.0 --patch-size "$PATCH" \
       "${weights_arg[@]}" --output "$OUT" --gpus 1 "train.batch_size_per_gpu=$SSL_BATCH" || exit 1
   CKPT=$OUT/model_final.rank_0.pth                       # score the NEW weights
@@ -77,14 +106,19 @@ ckpt_arg=()
 
 # ---- 3. score every scene ------------------------------------------------------------------
 failed=()
-for dir in data/hs_bench/*/; do
+for dir in "$BENCH"/*/; do
   scene=$(basename "$dir")
   labels=()
   k_arg=()                                                  # with labels, infer.py uses the class count
+  if [ "$HEAD" = road ]; then
+    road_cls=$($PY scripts/fetch_road_scenes.py --subset "$ROAD_SUBSET" --class-of "$scene") \
+      || { echo "!!! $scene FAILED (no road class in $ROAD_SUBSET)"; failed+=("$scene"); continue; }
+    k_arg=(--road-class "$road_cls")
+  fi
   if [ -d "$dir/labels" ]; then
     labels=(--labels "$dir/labels")
   else
-    k_arg=(--kmeans-k "$NOGT_K")                            # no labels (KSC): panels only, with NOGT_K clusters
+    k_arg+=(--kmeans-k "$NOGT_K")                           # no labels (KSC): panels only, with NOGT_K clusters
   fi
   echo "=== [$NAME] $scene (head $HEAD, split $SPLIT) $(date +%T) ==="
   # $SPLIT is unquoted on purpose: "70 30 1" must become three separate arguments

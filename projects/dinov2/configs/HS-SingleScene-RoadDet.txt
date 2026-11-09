@@ -1,0 +1,19 @@
+# Subset of s3://.../crh6108/HS-SingleScene/ used by --head road, and the GT class id of its road class.
+# Format: <Scene> (<road class id>). "Road", "Roads", "Asphalt" and "Asphalt road" all count as the road class.
+# Changed from the first list, to match the class names in Tanishq165/HSI_Datasets config/dataset.yaml:
+#   WHU-Hi-HanChuan 2 -> 14 (2 is Cowpea, 14 is Road); WHU-Hi-HongHu 14 -> 2 (14 is Lactuca sativa, 2 is Road);
+#   Chikusei 2 -> 5 (2 is Bare soil (farmland), 5 is Pavement (asphalt)).
+HS-SingleScene-RoadDet
+Chikusei (5)
+Houston13 (9)
+Houston18 (10)
+Muufl (5)
+Pavia_center (3)
+Pavia_University (1)
+Pingan (2)
+Qingyun (3)
+Tangdoaowan (2)
+Trento (6)
+WHU-Hi-HanChuan (14)
+WHU-Hi-HongHu (2)
+WHU-Hi-LongKou (8)

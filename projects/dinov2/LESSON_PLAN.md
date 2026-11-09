@@ -868,6 +868,19 @@ When it finishes, you have a checkpoint (`model_final.rank_0.pth`) in `outputs/s
 Feed that to `infer.py --checkpoint ...` and you've completed Track 1 → Track 2.
 (`run_benchmark.sh --ssl`, Lesson 10, does both steps for you.)
 
+**Training from scratch.** Add `--from-scratch` and step 2 above is skipped entirely: Meta's
+weights are never downloaded or loaded, and the model starts from the random numbers its
+constructor gave it (upstream logs "No checkpoint found. Initializing model from scratch").
+This mode uses a much longer schedule (`configs/ssl_scratch_vitl14.yaml`: 10,000 iterations
+instead of ~500) because a random ViT-L learns almost nothing in 500. `run_benchmark.sh
+--scratch` does it and then scores the new weights in the same run. Downstream nothing
+changes: `infer.py` loads the checkpoint, freezes the backbone, and trains the head on its
+patch embeddings as usual.
+
+> ⚠️ A from-scratch model trained on a few hundred tiles will not match Meta's weights. The
+> useful question is how much SSL on *your* tiles adds over a random backbone, so run all
+> three (Meta's, warm-started, scratch) and compare the workbooks.
+
 > **🔗 How it connects:** uses `dataset.find_tiles` (Lesson 4) and `ssl_dataset`
 > (9a); produces the checkpoint that `backbone.load_backbone` (Lesson 5) loads inside
 > `infer.py` (Lesson 7).
@@ -913,8 +926,10 @@ removed.
 ### 10b. Gather the scores: [scripts/summarize_trial.py](projects/dinov2/scripts/summarize_trial.py)
 
 It reads every `<scene>/metrics.json` under a run folder and writes **one Excel workbook**,
-`<run>/<run>.xlsx`, with each metric on its own sheet and one row per scene — a single file
-to download and pan through.
+`<run>/<run>.xlsx`, with an `Overall` sheet (one row per benchmark) and **one sheet per
+benchmark** — a single file to download and pan through. Every score that has a spread is
+written as `mean ± std` in one cell (e.g. `0.8123 ± 0.0123`, std across the CV folds), so those
+cells are text; a single split has no spread and shows the bare mean.
 
 > **▶ How you run it**
 > ```bash
@@ -923,13 +938,16 @@ to download and pan through.
 
 | Sheet | Holds |
 |---|---|
-| `Overall` | head, OA ± std, AA ± std, **train / test tile counts**, original and kept size, **pixels removed** (per side, total, %), labeled pixels lost, label purity — plus a note explaining the cropping |
-| `overall_acc`, `average_acc` | the mean, the std, and every fold's score |
-| `class_accuracy`, `class_support` | one column per class id |
-| `per_fold` | one row per scene and fold: tile counts, scores, missing classes, skip reasons |
-| `confusion` | each scene's confusion matrix, stacked in blocks |
-| `mse`, `mse_aligned` | the picture-reconstruction error |
+| `Overall` | one row per benchmark: head, **OA, AA, Precision, Recall, F1** (each `mean ± std`), reconstruction MSE, **train / test tile counts**, original and kept size, **pixels removed** (per side, total, %), labeled pixels lost, label purity — plus notes explaining the metrics and the cropping |
+| `<Scene>` (`IndianPines`, `Houston13`, `Salinas`, …) | that benchmark alone: headline metrics, a **per-class table** (support, Recall, Precision, F1, each `mean ± std`, plus pooled recall), the confusion matrix, and one row per fold (tile counts, scores, missing classes, skip reasons) |
 | `run_info` | model, weights, head, split, seed, patch size |
+
+> 🧠 **Concept — precision, recall, F1.** *Recall* asks "of the tiles that really are
+> class X, how many did the head find?" *Precision* asks "of the tiles the head *called*
+> class X, how many really are?" *F1* is their harmonic mean, so it is only high when both
+> are. The workbook uses the **macro** average (every class counts equally, so a rare class
+> matters as much as a common one). Macro recall is the same number as AA, and the micro
+> versions of all three equal OA, which is why only the macro ones get their own columns.
 
 If the `XlsxWriter` package isn't installed, it writes the same tables to one stacked CSV (the
 first column is the sheet name) and tells you so, rather than failing.

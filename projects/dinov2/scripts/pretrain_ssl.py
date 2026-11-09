@@ -1,9 +1,18 @@
 """
-Optional Track 1 (EC2): continued (light) DINOv2 SSL pretraining on UNLABELED PCA tiles.
+Optional Track 1 (EC2): DINOv2 SSL pretraining on UNLABELED PCA tiles.
 
-Warm-starts ViT-L/14 from Meta's official backbone and continues self-supervised learning
-for a short schedule (configs/ssl_continued_vitl14.yaml). Afterwards, point
-scripts/infer.py --checkpoint at the produced weights to compare them with Meta's.
+Two modes:
+
+  warm start (default)  Start ViT-L/14 from Meta's official backbone and continue
+                        self-supervised learning for a short schedule
+                        (configs/ssl_continued_vitl14.yaml).
+  --from-scratch        Start from RANDOM weights: Meta's weights are never loaded (nothing
+                        is downloaded, no --local-weights needed) and the longer schedule in
+                        configs/ssl_scratch_vitl14.yaml is used. Everything the model knows
+                        then comes from your tiles alone.
+
+Afterwards, point scripts/infer.py --checkpoint at the produced weights to compare them with
+Meta's (or with each other). infer.py treats the two kinds of checkpoint identically.
 
 No labels and no benchmark scenes are used here: SSL reads ``data/pca_tiles`` only, so the
 benchmark scenes that infer.py scores later stay completely unseen.
@@ -11,15 +20,17 @@ benchmark scenes that infer.py scores later stay completely unseen.
 What it does
 ------------
 1. Carve a subset of the PCA tiles into ``data/ssl_subset`` (a fraction of tiles).
-2. Load Meta's backbone (downloaded, or a local .pth on an air-gapped box) and remap it
-   into an SSLMetaArch-shaped checkpoint (student.backbone + teacher.backbone). The SSL
-   heads start random -- expected for a light warm-start.
+2. Warm start only: load Meta's backbone (downloaded, or a local .pth on an air-gapped box)
+   and remap it into an SSLMetaArch-shaped checkpoint (student.backbone + teacher.backbone).
+   The SSL heads start random either way. From scratch: skip this step; upstream sees an
+   empty MODEL.WEIGHTS and initializes every layer itself.
 3. Re-exec under ``torchrun`` (upstream reads RANK/WORLD_SIZE from it), register
    the EODinoTiles dataset in-process, and call upstream ``dinov2.train.train.main``.
 
 Usage (single GPU):
   python scripts/pretrain_ssl.py --tiles data/pca_tiles --fraction 0.3 \
       --output outputs/ssl_vitl14 --gpus 1
+  python scripts/pretrain_ssl.py --from-scratch --output outputs/ssl_scratch --gpus 1
 
 Heavy step -- run on an EC2 GPU with enough memory for ViT-L SSL (an 8 GB card
 will likely OOM; drop train.batch_size_per_gpu or use a larger instance).
@@ -32,7 +43,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]               # the projects/dinov2 folder
 sys.path.insert(0, str(ROOT / "src"))                    # so `import eodino` works
-CONFIG = ROOT / "configs" / "ssl_continued_vitl14.yaml"
+CONFIG = ROOT / "configs" / "ssl_continued_vitl14.yaml"          # warm start: short schedule
+SCRATCH_CONFIG = ROOT / "configs" / "ssl_scratch_vitl14.yaml"    # --from-scratch: long schedule
 
 
 # --------------------------------------------------------------------------- #
@@ -138,6 +150,10 @@ def parse_args():
     p.add_argument("--local-weights", default=None,
                    help="remap this already-downloaded backbone .pth instead of "
                         "fetching from torch.hub (required on the air-gapped EC2)")
+    p.add_argument("--from-scratch", action="store_true",
+                   help="train from random initialization instead of warm-starting from "
+                        "Meta's weights (no download; --local-weights is not allowed). "
+                        "Uses configs/ssl_scratch_vitl14.yaml unless --config is given.")
     p.add_argument("--weights", default="checkpoints/dinov2_vitl14_sslinit.pth")
     p.add_argument("--output", default="outputs/ssl_vitl14")
     p.add_argument("--global-crop-size", type=int, default=224,
@@ -149,7 +165,9 @@ def parse_args():
                         "resamples the official patch14 conv kernel to this size. "
                         "--global-crop-size must be divisible by this.")
     p.add_argument("--gpus", type=int, default=1)
-    p.add_argument("--config", default=str(CONFIG))
+    p.add_argument("--config", default=None,
+                   help="upstream config yaml (default: ssl_continued_vitl14.yaml, or "
+                        "ssl_scratch_vitl14.yaml with --from-scratch)")
     # internal: set when we are the torchrun child
     p.add_argument("--_run", action="store_true", help=argparse.SUPPRESS)
     # parse_known_args: flags we don't define (e.g. train.batch_size_per_gpu=8) are
@@ -159,6 +177,7 @@ def parse_args():
 
 def main():
     args, extra = parse_args()
+    args.config = args.config or str(SCRATCH_CONFIG if args.from_scratch else CONFIG)
 
     if args._run:
         # We are inside torchrun. `extra` carries the upstream opts overrides.
@@ -169,26 +188,38 @@ def main():
         raise SystemExit(
             f"--global-crop-size {args.global_crop_size} must be divisible by "
             f"--patch-size {args.patch_size}")
+    if args.from_scratch and args.local_weights:             # contradictory: fail before any slow step
+        raise SystemExit("--from-scratch trains from random weights; drop --local-weights "
+                         "(or drop --from-scratch to warm-start from them)")
 
     # rank-0 prep (runs once, before torchrun starts the training processes)
     n_tiles = make_subset(Path(args.tiles), Path(args.subset), args.fraction)
     print(f"[prep] SSL subset: {n_tiles} unlabeled PCA tiles -> {args.subset}")
-    if args.local_weights:                                   # offline: use the staged file
+    weights_opts = []                                        # from scratch: no MODEL.WEIGHTS at all
+    if args.from_scratch:
+        # Leaving MODEL.WEIGHTS at the config's '' makes upstream's checkpointer log "No
+        # checkpoint found. Initializing model from scratch" -- every layer keeps the random
+        # init the ViT constructor gave it. (--no-resume is always passed, so a stale
+        # checkpoint left in --output can't be picked up either.)
+        print("[prep] --from-scratch: random initialization, Meta's weights are NOT loaded")
+    elif args.local_weights:                                 # offline: use the staged file
         weights = remap_local_weights(
             Path(args.local_weights), Path(args.weights),
             args.global_crop_size, args.patch_size)
         print(f"[prep] local weights remapped -> {weights}")
+        weights_opts = [f"MODEL.WEIGHTS={weights}"]
     else:
         weights = export_official_weights(
             args.model, Path(args.weights), args.global_crop_size, args.patch_size)
         print(f"[prep] official weights remapped -> {weights}")
+        weights_opts = [f"MODEL.WEIGHTS={weights}"]
 
     # NB: output_dir is passed via --output-dir (see run_training), not opts.
     # student.patch_size goes through opts so the arch matches the remapped weights;
     # an explicit student.patch_size=... in `extra` still wins (appended last).
     opts = [
         f"train.dataset_path=EODinoTiles:root={args.subset}",
-        f"MODEL.WEIGHTS={weights}",
+        *weights_opts,
         f"student.patch_size={args.patch_size}",
         *extra,  # forward raw upstream overrides, e.g. train.batch_size_per_gpu=8
     ]

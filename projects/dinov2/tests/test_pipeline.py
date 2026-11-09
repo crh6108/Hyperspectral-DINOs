@@ -9,6 +9,7 @@ pillow, matplotlib and XlsxWriter + openpyxl (to read the workbook back).
 """
 import importlib.util
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -120,9 +121,8 @@ def test_infer_end_to_end_cv_and_workbook():
         sys.argv = ["summarize_trial.py", str(trial)]
         summ.main()
         wb = load_workbook(trial / "trialX.xlsx")
-        assert wb.sheetnames == ["Overall", "overall_acc", "average_acc", "class_accuracy",
-                                 "class_support", "per_fold", "confusion", "mse", "mse_aligned",
-                                 "run_info"], wb.sheetnames
+        # one sheet per benchmark, between the overview and the run info
+        assert wb.sheetnames == ["Overall", "SceneA", "SceneB", "run_info"], wb.sheetnames
         ov = wb["Overall"]
         head = [c.value for c in ov[1]]
         rows = {r[0].value: dict(zip(head, [c.value for c in r])) for r in ov.iter_rows(min_row=2, max_row=3)}
@@ -132,15 +132,24 @@ def test_infer_end_to_end_cv_and_workbook():
         assert a["train_tiles"] + a["test_tiles"] == a["patches_total"] == 126
         assert a["head"] == "logreg" and a["evaluation"] == "cross-validation" and a["folds scored"] == "3/3"
         assert a["removed_top"] == 3 and a["removed_bottom"] == 4 and a["removed_left"] == 2 and a["removed_right"] == 3
+        # std shares the cell with its mean: "0.9876 ± 0.0123", for every headline metric
+        for col in ("OA", "AA", "Precision (macro)", "Recall (macro)", "F1 (macro)"):
+            assert re.fullmatch(r"\d\.\d{4} ± \d\.\d{4}", a[col]), (col, a[col])
         text = " ".join(str(c.value) for r in ov.iter_rows() for c in r if c.value)
         assert "Pixels removed = border rows/columns cropped" in text   # the explanatory note
-        pf = wb["per_fold"]
-        assert pf.max_row == 1 + 3 * 2                                  # 3 folds x 2 scenes
-        ca = wb["class_accuracy"]
-        assert [c.value for c in ca[1]][1:] == [3, 7, 12]
-        cm = wb["confusion"]
-        assert "SceneA" in cm["A1"].value and cm.max_row >= 10
-        assert wb["overall_acc"].max_column == 3 + 3                    # scene, mean, std + 3 folds
+
+        sa = wb["SceneA"]                                               # a benchmark's own sheet
+        cells = [[c.value for c in r] for r in sa.iter_rows()]
+        flat = " ".join(str(v) for r in cells for v in r if v is not None)
+        assert "Confusion matrix" in flat and "classes missing from train" in flat
+        start = next(i for i, r in enumerate(cells) if r[0] == "class id")
+        assert cells[start][2:5] == ["Recall", "Precision", "F1"]
+        per_class = cells[start + 1:start + 4]
+        assert [r[0] for r in per_class] == [3, 7, 12]                  # one row per class id
+        for r in per_class:
+            assert all(re.fullmatch(r"\d\.\d{4} ± \d\.\d{4}", r[j]) for j in (2, 3, 4)), r
+        fold_hdr = next(i for i, r in enumerate(cells) if r[0] == "fold")
+        assert len([r for r in cells[fold_hdr + 1:] if r[0] is not None]) == 3   # 3 folds
 
 
 def test_infer_single_split_all_three_heads():
@@ -180,6 +189,80 @@ def test_csv_fallback_when_xlsxwriter_missing():
         csv_file = out.parent / "trialY.csv"
         assert csv_file.exists() and "Overall" in csv_file.read_text()
         assert not (out.parent / "trialY.xlsx").exists()
+
+
+def test_single_split_workbook_has_bare_means_and_old_json_still_summarizes():
+    from openpyxl import load_workbook
+    summ = load_script("summarize_trial")
+    with tempfile.TemporaryDirectory() as tmp:
+        _, out = run_scene(tmp, "OneSplit", trial="trialZ", split=("70", "30", "0"))
+        # an older metrics.json (no precision / recall / f1 keys) must still produce a workbook
+        s = json.loads((out / "metrics.json").read_text())
+        for k in [k for k in s if k.startswith(("class_precision", "class_recall", "class_f1"))
+                  or k in ("precision", "recall", "f1", "precision_std", "recall_std", "f1_std")]:
+            del s[k]
+        (out / "metrics.json").write_text(json.dumps(s))
+        sys.argv = ["summarize_trial.py", str(out.parent)]
+        summ.main()
+        wb = load_workbook(out.parent / "trialZ.xlsx")
+        ov = wb["Overall"]
+        head = [c.value for c in ov[1]]
+        row = dict(zip(head, [c.value for c in ov[2]]))
+        for col in ("OA", "AA", "Precision (macro)", "Recall (macro)", "F1 (macro)"):
+            assert re.fullmatch(r"\d\.\d{4}", row[col]), (col, row[col])   # one split -> no ± part
+
+
+def test_sheet_names_are_valid_and_unique():
+    summ = load_script("summarize_trial")
+    taken = {"overall", "run_info"}
+    names = [summ.sheet_name(n, taken) for n in
+             ("Overall", "Salinas", "salinas", "A/B:C", "x" * 40, "x" * 40)]
+    assert len({n.lower() for n in names}) == len(names)
+    assert all(len(n) <= 31 and not re.search(r"[\[\]:*?/\\]", n) for n in names)
+
+
+def test_road_subset_parsing():
+    from eodino import roads
+    sub = roads.load_subset()                                   # the shipped configs/HS-SingleScene-RoadDet.txt
+    assert len(sub) == 13 and sub["Pavia_Center"] == 3 and sub["Pavia_University"] == 1
+    assert (sub["WHU-Hi-HanChuan"], sub["WHU-Hi-HongHu"], sub["Chikusei"]) == (14, 2, 5)
+    assert set(sub) == set(roads.KNOWN_FILES)                   # every scene has a known file pair
+    assert roads.canonical("Pavia_center") == "Pavia_Center"
+    assert roads.folder_candidates("Pavia_center") == ["Pavia_Center", "Pavia Center"]
+
+
+def test_road_head_saves_binary_masks_per_scene():
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as tmp:
+        prep = load_script("prepare_hs_benchmarks")
+        infer = load_script("infer")
+        img, gt = synthetic_scene()
+        root = Path(tmp) / "bench" / "S"
+        info = prep.prepare_scene(img, gt, 14, root, "S")
+        backbone.load_backbone = lambda *a, **k: FakeViT(14).eval()
+        out = Path(tmp) / "out" / "S"
+        base = ["infer.py", "--data", str(root / "tiles"), "--labels", str(root / "labels"),
+                "--patch-size", "14", "--head", "road", "--split", "70", "30", "1", "--out", str(out)]
+        sys.argv = base + ["--road-class", "7"]
+        infer.main()
+        pred, gt_png = (np.asarray(Image.open(out / f"road_{n}.png")) for n in ("pred", "gt"))
+        cropped = np.load(root / "labels" / "S.npy")
+        assert pred.shape == gt_png.shape == cropped.shape == (196, 126)
+        assert set(np.unique(pred)) <= {0, 255} and set(np.unique(gt_png)) <= {0, 255}
+        assert ((gt_png == 255) == (cropped == 7)).all()          # GT mask is exactly the road class
+        assert (pred == 255).any()                                # predicted some road, in patch-sized blocks
+        assert pred[:14, :14].min() == pred[:14, :14].max()
+        assert (out / "road_compare.png").exists() and (out / "road_pred.npy").exists()
+        assert json.loads((out / "metrics.json").read_text())["road_class"] == 7   # normal metrics still written
+        # a class that is not in the GT, or no class at all, is refused before the model loads
+        for extra in (["--road-class", "99"], []):
+            sys.argv = base + extra
+            try:
+                infer.main()
+            except SystemExit as e:
+                assert isinstance(e.code, str) and "road" in e.code
+            else:
+                raise AssertionError(f"expected SystemExit for {extra}")
 
 
 def test_bad_options_fail_before_the_model_loads():

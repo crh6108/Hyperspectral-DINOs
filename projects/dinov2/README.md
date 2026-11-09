@@ -15,7 +15,8 @@ Track 2              frozen DINOv2 (Meta's weights, or Track 1's) ◄──┘
                        └─► 1 embedding per patch ─► train / test split (or CV folds)
                             ─► fit head on train patches ─► score on test patches
                             ─► metrics.json / metrics.png / split.json per scene
-                            ─► ONE workbook per run  (<run>.xlsx, one sheet per metric)
+                            ─► ONE workbook per run  (<run>.xlsx, one sheet per benchmark;
+                                         OA / AA / precision / recall / F1, each as mean ± std)
 ```
 
 A **tile is one patch**: the `--patch-size` × `--patch-size` square (14 for the official
@@ -71,9 +72,18 @@ bash scripts/run_benchmark.sh ots_mlp_ps14_v1 \
 
 # Track 1 first: continue SSL on the unlabeled tiles, then score those weights
 bash scripts/run_benchmark.sh ssl_mlp_ps14_v1 --ssl --ckpt checkpoints/dinov2_vitl14_pretrain.pth
+
+# Track 1 from RANDOM weights (Meta's weights are never loaded), then score those weights
+bash scripts/run_benchmark.sh scratch_mlp_ps14_v1 --scratch
 ```
 Options: `--head mlp|logreg|kmeans`, `--split "TRAIN TEST CV"`, `--patch N`, `--seed N`,
-`--no-push`, `--push-weights`. See the header of the script.
+`--ssl`, `--scratch`, `--no-push`, `--push-weights`.
+
+`--scratch` trains the SSL model from random initialization (`pretrain_ssl.py --from-scratch`,
+long schedule in `configs/ssl_scratch_vitl14.yaml`) and then scores it exactly like any other
+checkpoint: backbone frozen, head trained on its patch embeddings. It cannot be combined with
+`--ckpt`. Treat the result as a small-data experiment; compare it against Meta's weights and
+against an untrained backbone before drawing conclusions. See the header of the script.
 
 **Or step by step**
 ```bash

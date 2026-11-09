@@ -115,14 +115,32 @@ def main():
     p.add_argument("--out", default="data/hs_bench", help="folder to write the prepared scenes into")
     p.add_argument("--patch-size", type=int, default=14,
                    help="DINOv2 patch size; every scene is cropped to a multiple of it")
+    p.add_argument("--road-subset", default=None, metavar="TXT",
+                   help="prepare the road-detection scenes listed in this file instead of SCENES "
+                        "(--raw then holds <Scene>/<cube>.mat + <gt>.mat, as scripts/fetch_road_scenes.py "
+                        "writes them)")
     args = p.parse_args()
 
+    scenes = SCENES
+    if args.road_subset:
+        from eodino import roads
+        scenes = {}
+        for scene in roads.load_subset(args.road_subset):
+            mats = sorted((Path(args.raw) / scene).glob("*.mat"))
+            gts = [m for m in mats if "gt" in m.name.lower()]
+            cubes = [m for m in mats if m not in gts]
+            if len(gts) != 1 or len(cubes) != 1:
+                raise SystemExit(f"{scene}: expected one cube and one GT .mat in {Path(args.raw) / scene}, "
+                                 f"found {[m.name for m in mats]}")
+            scenes[scene] = (f"{scene}/{cubes[0].name}", f"{scene}/{gts[0].name}")
+
     rows = []
-    for scene, (cube_f, gt_f) in SCENES.items():
+    for scene, (cube_f, gt_f) in scenes.items():
         cube = pick(read_mat(Path(args.raw) / cube_f), 3, cube_f)
         img = cube_to_pca_rgb(cube)
         gt = None
-        if gt_f:
+        if gt_f: # If it has a ground truth
+            # using the base file path, append a /data to it. read_mat(path, 2, gt_file)
             gt = np.rint(pick(read_mat(Path(args.raw) / gt_f), 2, gt_f)).astype(np.int64)
             assert gt.shape == img.shape[:2], f"{scene}: GT {gt.shape} != cube {img.shape[:2]}"
         info = prepare_scene(img, gt, args.patch_size, Path(args.out) / scene, scene)

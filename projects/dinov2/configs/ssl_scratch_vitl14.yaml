@@ -1,0 +1,54 @@
+# DINOv2 SSL from RANDOM initialization (scripts/pretrain_ssl.py --from-scratch).
+#
+# Nothing is loaded from Meta: MODEL.WEIGHTS stays '' so upstream's checkpointer logs
+# "No checkpoint found. Initializing model from scratch" and every layer keeps the random
+# init the ViT constructor gave it. Overrides upstream dinov2/configs/ssl_default_config.yaml.
+#
+# Differences from ssl_continued_vitl14.yaml (the warm-start config):
+#   - a much longer schedule: 100 epochs * 100 iters = 10,000 iterations (warm start: 500).
+#     A random ViT-L learns almost nothing in 500 iterations; 10k is still SHORT by SSL
+#     standards (Meta used ~625k), so treat the result as a small-data experiment, not a
+#     replacement for the official weights.
+#   - a gentler peak learning rate (base_lr 2e-4, the value Meta's own vitl14 recipe uses)
+#     and a 10-epoch warmup, because large ViTs trained from scratch are unstable at the
+#     upstream default (4e-3). lr is scaled by sqrt(batch / 1024) on top of this.
+#
+# Same as the warm-start config (must stay, so infer.py can load the checkpoint):
+#   - arch vit_large, patch_size 14, ffn_layer mlp (upstream default), block_chunks 4;
+#     crop sizes divisible by 1, 2, 7 and 14.
+#
+# Capacity warning: ViT-L (300M parameters) on a small tile set overfits the SSL task easily.
+# For a fairer from-scratch experiment pass a smaller arch through to upstream, e.g.
+#     python scripts/pretrain_ssl.py --from-scratch student.arch=vit_base ...
+# and score it with  infer.py --model dinov2_vitb14 --checkpoint ...  (the names must match).
+#
+# Batch size: 16 per GPU here; run_benchmark.sh passes train.batch_size_per_gpu=$SSL_BATCH
+# (default 8) because 16 runs out of memory on a 15 GB T4.
+MODEL:
+  WEIGHTS: ''            # deliberately empty: random init
+
+train:
+  dataset_path: EODinoTiles:root=data/ssl_subset   # registered by eodino.ssl_dataset
+  batch_size_per_gpu: 16
+  num_workers: 6
+  OFFICIAL_EPOCH_LENGTH: 100
+
+student:
+  arch: vit_large
+  patch_size: 14
+  block_chunks: 4
+
+crops:
+  global_crops_size: 224
+  local_crops_size: 98
+
+optim:
+  epochs: 100
+  warmup_epochs: 10
+  base_lr: 2.0e-04
+  freeze_last_layer_epochs: 1
+
+teacher:
+  # Upstream reads this from `teacher:` (train.py build_schedulers), NOT from `optim:`.
+  # 30 is upstream's default; it is listed so it is visible and stays <= optim.epochs.
+  warmup_teacher_temp_epochs: 30

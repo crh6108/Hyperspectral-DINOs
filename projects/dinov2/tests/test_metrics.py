@@ -56,6 +56,65 @@ def test_confusion_counts_match_the_labeled_test_tiles():
         assert r["train_tiles"] + r["test_tiles"] == len(y)
 
 
+def test_precision_recall_f1_from_a_known_confusion_matrix():
+    # rows = true class, cols = predicted. Class 2 is never predicted; class 0 is over-predicted.
+    cm = np.array([[8, 1, 1],
+                   [4, 6, 0],
+                   [2, 0, 0]])
+    p, r, f = metrics._prf(cm)
+    assert np.allclose(r, [8 / 10, 6 / 10, 0.0])                    # recall = TP / true
+    assert np.allclose(p, [8 / 14, 6 / 7, 0.0])                     # precision = TP / predicted
+    assert np.allclose(f, [2 * (8 / 14) * 0.8 / (8 / 14 + 0.8),
+                           2 * (6 / 7) * 0.6 / (6 / 7 + 0.6), 0.0])
+    # a class that has true tiles but is never predicted scores 0 (penalised), not NaN
+    assert p[2] == 0.0 and f[2] == 0.0
+    # a class with NO true tiles is NaN everywhere: nothing to score it on
+    p, r, f = metrics._prf(np.array([[5, 0], [0, 0]]))
+    assert p[1] != p[1] and r[1] != r[1] and f[1] != f[1] and r[0] == 1.0
+
+
+def test_macro_recall_equals_aa_and_micro_equals_oa():
+    X, y = make_scene(seed=3)
+    for cv in (0, 1):
+        s = metrics.evaluate_folds(X, y, tiling.make_folds(len(y), 70, 30, cv), CLASS_IDS, head="logreg")
+        for r in s["per_fold"]:                                     # macro recall == AA, fold by fold
+            assert abs(r["recall"] - r["aa"]) < 1e-12
+            assert 0.0 <= r["precision"] <= 1.0 and 0.0 <= r["f1"] <= 1.0
+        assert abs(s["recall"] - s["average_accuracy"]) < 1e-12
+        cm = np.array(s["confusion_matrix"])
+        micro = np.trace(cm) / cm.sum()                             # micro P = R = F1 = pooled accuracy
+        p, r, f = metrics._prf(cm)
+        assert abs(micro - cm.trace() / cm.sum()) < 1e-12 and abs(np.nanmean(r) - np.nanmean(
+            [c for c in s["class_accuracy"] if c is not None])) < 1e-12
+
+
+def test_per_class_precision_recall_f1_and_their_spread():
+    X, y = make_scene(seed=4)
+    s = metrics.evaluate_folds(X, y, tiling.make_folds(len(y), 70, 30, 1), CLASS_IDS, head="logreg")
+    for key in ("precision", "recall", "f1"):
+        mean, std = s[f"class_{key}"], s[f"class_{key}_std"]
+        assert len(mean) == len(std) == len(CLASS_IDS)
+        assert all(0.0 <= m <= 1.0 for m in mean) and all(sd is not None and sd >= 0 for sd in std)
+        assert s[f"{key}_std"] is not None                          # 3 folds -> a spread exists
+    # the stored spread is the population std of the per-fold values
+    folds = [r["f1"] for r in s["per_fold"]]
+    assert abs(s["f1"] - np.mean(folds)) < 1e-12 and abs(s["f1_std"] - np.std(folds)) < 1e-12
+    # one split -> no spread anywhere
+    one = metrics.evaluate_folds(X, y, tiling.make_folds(len(y), 70, 30, 0), CLASS_IDS, head="logreg")
+    assert one["f1_std"] is None and one["precision_std"] is None and one["recall_std"] is None
+    assert all(sd is None for sd in one["class_f1_std"])
+
+
+def test_class_absent_from_some_folds_is_averaged_over_the_folds_that_have_it():
+    # class 12 appears in the test side of exactly one fold -> mean over that fold, std None
+    mean, std = metrics._spread([np.array([1.0, 0.5, np.nan]), np.array([0.5, 0.5, 0.8]),
+                                 np.array([0.75, np.nan, np.nan])])
+    assert mean == [0.75, 0.5, 0.8]
+    assert std[0] is not None and abs(std[0] - np.std([1.0, 0.5, 0.75])) < 1e-12
+    assert std[1] == 0.0 and std[2] is None
+    assert metrics._spread([np.array([np.nan])]) == ([None], [None])
+
+
 def test_unlabeled_tiles_never_train_or_score():
     X, y = make_scene(unlabeled_frac=0.5)
     folds = tiling.make_folds(len(y), 70, 30, cv=0, seed=2)

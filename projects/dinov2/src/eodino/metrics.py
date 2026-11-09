@@ -10,12 +10,19 @@ Setup (all decided in :mod:`eodino.tiling` and ``scripts/infer.py``):
 Three heads are available (``--head``); the DINOv2 backbone itself is never changed:
   - ``mlp``    : a small neural network (scikit-learn ``MLPClassifier``).  [default]
   - ``logreg`` : logistic regression, a single linear layer (``LogisticRegression``).
+  - ``road``   : a fixed tiny MLP with one hidden layer of 2 units (``MLPClassifier``). Scored
+                 exactly like the others (all classes); infer.py also saves a binary road mask
+                 per scene (see :mod:`eodino.roads`).
   - ``kmeans`` : unsupervised KMeans clusters, each named after the class it overlaps most
                  in the TRAIN tiles (Hungarian matching) -- see :class:`KMeansHead`.
 
 Reported (see :func:`evaluate_folds`):
   - overall accuracy (OA)  : share of test tiles labeled correctly,
   - average accuracy (AA)  : mean of the per-class recalls (rare classes count equally),
+  - precision / recall / F1: macro-averaged (every class counts equally), mean and std over
+                             the folds, plus the same three per class (``class_precision`` ...).
+                             Macro recall equals AA; micro P / R / F1 would all equal OA,
+                             so only the macro versions are stored (see :func:`_prf`),
   - class accuracy         : per-class recall, pooled over all folds,
   - confusion matrix       : rows = true class, cols = predicted class, summed over folds,
   - feature-reconstruction MSE (:class:`MseAccumulator`): the 3-component feature PCA (as
@@ -39,7 +46,7 @@ from typing import Optional
 import numpy as np
 
 LABEL_EXTS = (".mat", ".npy", ".npz", ".tif", ".tiff", ".png")
-HEADS = ("mlp", "logreg", "kmeans")
+HEADS = ("mlp", "logreg", "kmeans", "road")
 
 
 # --------------------------------------------------------------------------- #
@@ -170,6 +177,10 @@ def build_head(name: str, n_classes: int, hidden: tuple[int, ...] = (512, 128), 
         from sklearn.neural_network import MLPClassifier        # lazy
         # hidden layers + scikit-learn's softmax output layer over the classes
         return MLPClassifier(hidden_layer_sizes=tuple(hidden), max_iter=1000, random_state=seed), True
+    if name == "road":
+        from sklearn.neural_network import MLPClassifier        # lazy
+        # fixed tiny MLP: one hidden layer of 2 units; ignores ``hidden`` / --mlp-hidden
+        return MLPClassifier(hidden_layer_sizes=(2,), max_iter=1000, random_state=seed), True
     if name == "logreg":
         from sklearn.linear_model import LogisticRegression     # lazy
         return LogisticRegression(max_iter=1000), True
@@ -183,14 +194,53 @@ def build_head(name: str, n_classes: int, hidden: tuple[int, ...] = (512, 128), 
 # --------------------------------------------------------------------------- #
 def _accuracies(cm: np.ndarray) -> tuple[np.ndarray, float, float]:
     """From a confusion matrix: per-class recall, overall accuracy, average accuracy."""
-    support = cm.sum(axis=1)                                       # true tiles per class
-    with np.errstate(invalid="ignore", divide="ignore"):           # 0/0 -> nan (class absent)
+    support = cm.sum(axis=1) # Gather total num of true classes
+    with np.errstate(invalid="ignore", divide="ignore"): # 0/0 -> nan (class absent)
         per_class = np.where(support > 0, np.diag(cm) / support, np.nan)
-    total = cm.sum()
-    oa = float(np.trace(cm) / total) if total else float("nan")
-    aa = float(np.nanmean(per_class)) if total else float("nan")
+    total = cm.sum() # Total number of classes evaluated
+    oa = float(np.trace(cm) / total) if total else float("nan") # "predictive" accuracy
+    aa = float(np.nanmean(per_class)) if total else float("nan") # average "predictive" accuracy
     return per_class, oa, aa
+#per class? per total? How does it handle imbalance?
 
+
+def _prf(cm: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """From a confusion matrix (rows = true, cols = predicted): per-class precision, recall, F1.
+
+    * recall    = TP / (tiles that ARE this class)        -- "of the real ones, how many found"
+    * precision = TP / (tiles the head CALLED this class)  -- "of the ones it called, how many right"
+    * F1        = 2PR / (P + R)                            -- harmonic mean of the two
+
+    A class with no true tiles in ``cm`` is NaN in all three (nothing to score it on). A class
+    that has true tiles but was never predicted gets precision 0 and F1 0 (the head failed it),
+    not NaN, so missing a class is penalised rather than ignored.
+    """
+    cm = np.asarray(cm, dtype=np.float64)
+    tp = np.diag(cm)
+    support = cm.sum(axis=1)                       # true tiles per class
+    called = cm.sum(axis=0)                        # tiles predicted as each class
+    present = support > 0
+    with np.errstate(invalid="ignore", divide="ignore"):
+        recall = np.where(present, tp / support, np.nan)
+        precision = np.where(present, np.where(called > 0, tp / called, 0.0), np.nan)
+        denom = precision + recall
+        f1 = np.where(present, np.where(denom > 0, 2 * precision * recall / denom, 0.0), np.nan)
+    return precision, recall, f1
+
+
+def _spread(values: list[np.ndarray]) -> tuple[list, list]:
+    """Per-class mean and population std over folds, ignoring folds where a class is absent.
+
+    ``values`` is one array per scored fold, each of length n_classes (NaN = class absent from
+    that fold's test tiles). Returns two JSON-friendly lists; the std entry is ``None`` unless
+    the class was scored in at least two folds (mirrors ``oa_std`` being ``None`` for one fold).
+    """
+    mean, std = [], []
+    for col in np.vstack(values).T:                             # one column per class
+        v = col[~np.isnan(col)]                                 # the folds that scored this class
+        mean.append(float(v.mean()) if len(v) else None)
+        std.append(float(v.std()) if len(v) > 1 else None)      # np.std = population std, like oa_std
+    return mean, std
 
 def evaluate_folds(
     X: np.ndarray,
@@ -200,8 +250,13 @@ def evaluate_folds(
     head: str = "mlp",
     hidden: tuple[int, ...] = (512, 128),
     seed: int = 0,
+    pred_out: Optional[np.ndarray] = None,
 ) -> dict:
     """Train the head on each fold's train tiles and score it on that fold's test tiles.
+
+    ``pred_out`` (optional, ``(N,)`` int array pre-filled with -1) receives each scored test
+    tile's predicted class id, in place. With CV every tile is tested once, so it ends up
+    holding one prediction per labeled tile; with a single split only the test tiles are set.
 
     ``X`` is ``(N, C)``: one embedding per tile of the scene (ALL tiles, in row-major grid
     order). ``y`` is ``(N,)``: that tile's class id, or ``-1`` when unlabeled. ``folds`` is
@@ -232,6 +287,7 @@ def evaluate_folds(
 
     confusion = np.zeros((k, k), dtype=np.int64)       # pooled over folds
     per_fold, oas, aas = [], [], []
+    fold_prf = []                                      # per scored fold: (precision, recall, f1) per class
     for n, (tr_all, te_all) in enumerate(folds, start=1):
         tr = tr_all[labeled[tr_all]]                   # labeled tiles on each side
         te = te_all[labeled[te_all]]
@@ -241,7 +297,8 @@ def evaluate_folds(
             "labeled_train": int(len(tr)), "labeled_test": int(len(te)),
             "missing_in_train": [c for c in class_ids if not (y[tr] == c).any()],
             "missing_in_test": [c for c in class_ids if not (y[te] == c).any()],
-            "oa": None, "aa": None, "skipped": None,
+            "oa": None, "aa": None, "precision": None, "recall": None, "f1": None,
+            "skipped": None,
         }
         if np.unique(y[tr]).size < 2:
             rec["skipped"] = "fewer than 2 classes among labeled train tiles"
@@ -258,6 +315,8 @@ def evaluate_folds(
             Xtr, Xte = scaler.transform(Xtr), scaler.transform(Xte)
         clf.fit(Xtr, y[tr])
         pred = clf.predict(Xte)
+        if pred_out is not None:
+            pred_out[te] = pred
 
         # Count (true, predicted) pairs: pair (g, p) becomes the single number g*k + p,
         # np.bincount counts each number, and reshape turns the counts into a k x k table.
@@ -265,6 +324,11 @@ def evaluate_folds(
         cm = np.bincount(g * k + p, minlength=k * k).reshape(k, k)
         confusion += cm
         _, rec["oa"], rec["aa"] = _accuracies(cm)
+        prec, rec_, f1 = _prf(cm)
+        # Macro = plain mean over the classes present in this fold's test tiles. Macro recall
+        # is the same number as AA; micro precision / recall / F1 all equal OA (single label).
+        rec["precision"], rec["recall"], rec["f1"] = (float(np.nanmean(v)) for v in (prec, rec_, f1))
+        fold_prf.append((prec, rec_, f1))
         oas.append(rec["oa"])
         aas.append(rec["aa"])
         per_fold.append(rec)
@@ -276,12 +340,23 @@ def evaluate_folds(
     per_class, _, _ = _accuracies(confusion)
     support = confusion.sum(axis=1)
     multi = len(oas) > 1
+    scored = [r for r in per_fold if not r["skipped"]]
+    macro = {}                                         # precision / recall / f1: mean + std over folds
+    for key in ("precision", "recall", "f1"):
+        vals = [r[key] for r in scored]
+        macro[key] = float(np.mean(vals))
+        macro[f"{key}_std"] = float(np.std(vals)) if multi else None
+    by_class = {}                                      # same, per class (folds where it is absent are skipped)
+    for i, key in enumerate(("precision", "recall", "f1")):
+        by_class[f"class_{key}"], by_class[f"class_{key}_std"] = _spread([f[i] for f in fold_prf])
     return {
         "classifier": head,
         "overall_accuracy": float(np.mean(oas)),
         "average_accuracy": float(np.nanmean(aas)),
         "oa_std": float(np.std(oas)) if multi else None,
         "aa_std": float(np.nanstd(aas)) if multi else None,
+        **macro,
+        **by_class,
         "per_fold": per_fold,
         "n_folds": len(folds),
         "n_folds_scored": len(oas),

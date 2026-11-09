@@ -33,9 +33,9 @@ import numpy as np
 # Make `import eodino` work when this file is run directly (the package lives in ../src).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from eodino import aws, backbone, dataset, feature_pca, metrics, tiling  # noqa: E402
+from eodino import aws, backbone, dataset, feature_pca, metrics, roads, tiling  # noqa: E402
 
-
+# Name = [weights]_[train]_[head]_[patch]_[split]_[num]
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     # --- inputs ---------------------------------------------------------------
@@ -58,8 +58,9 @@ def parse_args():
     # --- scoring (used with --labels) -----------------------------------------
     p.add_argument("--head", choices=list(metrics.HEADS), default="mlp",
                    help="what is trained on the train patches: 'mlp' (small neural net, "
-                        "default), 'logreg' (logistic regression), or 'kmeans' "
-                        "(clusters named by the train labels)")
+                        "default), 'logreg' (logistic regression), 'kmeans' "
+                        "(clusters named by the train labels), or 'road' (fixed MLP with "
+                        "one hidden layer of 2 units; ignores --mlp-hidden)")
     p.add_argument("--mlp-hidden", default="512,128",
                    help="hidden-layer widths for --head mlp, comma-separated")
     p.add_argument("--split", nargs=3, type=float, default=[70, 30, 1],
@@ -77,6 +78,10 @@ def parse_args():
     p.add_argument("--road-cluster", type=int, default=None,
                    help="force which cluster (0..k-1) is 'road' -> binary mask. Default: k=2 "
                         "uses the smaller cluster; k>2 colours every cluster.")
+    p.add_argument("--road-class", type=int, default=None,
+                   help="GT class id of the road class. With --head road this is required: the "
+                        "predicted road patches are saved as a binary mask (road_pred.png) next "
+                        "to the ground-truth one (road_gt.png) and a comparison (road_compare.png)")
     p.add_argument("--out", default="outputs/infer", help="output folder")
     return p.parse_args()
 
@@ -120,6 +125,8 @@ def main():
                          f"got {args.split}")
     cv = int(cv)
     hidden = parse_hidden(args.mlp_hidden)
+    if args.head == "road" and (args.road_class is None or not args.labels):
+        raise SystemExit("--head road needs --labels and --road-class <GT class id of the road class>")
 
     ds = dataset.PCATileDataset(args.data, patch_size=args.patch_size, s3_prefix=args.s3_prefix)
     n = len(ds) if args.limit <= 0 else min(args.limit, len(ds))
@@ -134,6 +141,8 @@ def main():
         class_ids = sorted({int(c) for g in gt_cache.values() for c in np.unique(g) if c > 0})
         if len(class_ids) < 2:
             raise SystemExit(f"need >= 2 labeled classes, found {class_ids}")
+        if args.head == "road" and args.road_class not in class_ids:
+            raise SystemExit(f"--road-class {args.road_class} is not a labeled class in the GT {class_ids}")
     k = args.kmeans_k or (len(class_ids) if class_ids else 2)   # panel clusters: default = #classes
     if args.road_cluster is not None and not (0 <= args.road_cluster < k):
         raise SystemExit(f"--road-cluster must be in [0, {k - 1}] for k={k}")
@@ -150,6 +159,7 @@ def main():
     # ---- per-image loop ------------------------------------------------------------
     mse = metrics.MseAccumulator()                 # picture-reconstruction error
     crops, Xs, ys, purities = [], [], [], []       # collected over the labeled images
+    gts_cropped = []                               # each labeled image's cropped GT raster
     labeled_px_removed = 0                         # labeled pixels lost to border cropping
     for i in range(n):
         tensor, meta = ds[i]                       # tensor for the model; meta carries the image
@@ -184,6 +194,7 @@ def main():
                 labeled_px_removed += int((gt > 0).sum() - (gt_c > 0).sum())
                 labels, purity = tiling.patch_labels(gt_c, args.patch_size, class_ids)
                 crops.append(crop)
+                gts_cropped.append(gt_c)
                 Xs.append(tokens.cpu().numpy().astype(np.float32))
                 ys.append(labels)
                 purities.append(purity)
@@ -198,9 +209,11 @@ def main():
 
     # ---- split the patches, fit the head, score it ---------------------------------
     X, y, purity = np.concatenate(Xs), np.concatenate(ys), np.concatenate(purities)
+    pred_tiles = np.full(len(y), -1, dtype=np.int64)           # predicted class per scored patch
     try:
         folds = tiling.make_folds(len(y), train_w, test_w, cv, args.seed)
-        summary = metrics.evaluate_folds(X, y, folds, class_ids, args.head, hidden, args.seed)
+        summary = metrics.evaluate_folds(X, y, folds, class_ids, args.head, hidden, args.seed,
+                                         pred_out=pred_tiles)
     except ValueError as e:
         raise SystemExit(f"scoring failed: {e}")
 
@@ -231,9 +244,22 @@ def main():
         "test_indices": [te.tolist() for _, te in folds],
     }))
 
+    if args.head == "road":
+        if len(crops) != 1:
+            raise SystemExit("--head road saves one mask per scene; give --data a single scene image")
+        masks = roads.road_masks(pred_tiles, crops[0].grid, args.patch_size,
+                                 gts_cropped[0], args.road_class)
+        roads.save_road_masks(masks, out_dir, args.road_class)
+        summary["road_class"] = args.road_class
+        (out_dir / "metrics.json").write_text(json.dumps(summary, indent=2))
+        print(f"Road masks (class {args.road_class}) -> {out_dir}/road_pred.png, road_gt.png, road_compare.png")
+
     spread = lambda m, s: f"{m:.4f}" if s is None else f"{m:.4f} ± {s:.4f}"   # noqa: E731
     print(f"OA {spread(summary['overall_accuracy'], summary['oa_std'])} | "
           f"AA {spread(summary['average_accuracy'], summary['aa_std'])} | "
+          f"P {spread(summary['precision'], summary['precision_std'])} | "
+          f"R {spread(summary['recall'], summary['recall_std'])} | "
+          f"F1 {spread(summary['f1'], summary['f1_std'])} | "
           f"{summary['n_folds_scored']}/{summary['n_folds']} fold(s) | "
           f"{summary['n_scored_tiles']:,} test tiles | "
           f"{info['removed_px']:,} px cropped ({info['removed_pct']:.1f}%) -> {report}")
