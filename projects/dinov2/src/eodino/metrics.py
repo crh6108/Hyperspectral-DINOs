@@ -10,9 +10,11 @@ Setup (all decided in :mod:`eodino.tiling` and ``scripts/infer.py``):
 Three heads are available (``--head``); the DINOv2 backbone itself is never changed:
   - ``mlp``    : a small neural network (scikit-learn ``MLPClassifier``).  [default]
   - ``logreg`` : logistic regression, a single linear layer (``LogisticRegression``).
-  - ``road``   : a fixed tiny MLP with one hidden layer of 2 units (``MLPClassifier``). Scored
-                 exactly like the others (all classes); infer.py also saves a binary road mask
-                 per scene (see :mod:`eodino.roads`).
+  - ``road``   : a fixed tiny MLP with one hidden layer of 2 units (``MLPClassifier``) on the tile
+                 embeddings. NOTE: ``scripts/infer.py --head road`` no longer uses this one; it
+                 runs the pixel-level upsampling decoder in :mod:`eodino.road_decoder` (whose
+                 per-pixel head is the same 2-unit MLP). This tile version is kept so
+                 :func:`evaluate_folds` still accepts every name in ``HEADS``.
   - ``kmeans`` : unsupervised KMeans clusters, each named after the class it overlaps most
                  in the TRAIN tiles (Hungarian matching) -- see :class:`KMeansHead`.
 
@@ -323,16 +325,36 @@ def evaluate_folds(
         g, p = lut[y[te]], lut[pred]
         cm = np.bincount(g * k + p, minlength=k * k).reshape(k, k)
         confusion += cm
-        _, rec["oa"], rec["aa"] = _accuracies(cm)
-        prec, rec_, f1 = _prf(cm)
-        # Macro = plain mean over the classes present in this fold's test tiles. Macro recall
-        # is the same number as AA; micro precision / recall / F1 all equal OA (single label).
-        rec["precision"], rec["recall"], rec["f1"] = (float(np.nanmean(v)) for v in (prec, rec_, f1))
-        fold_prf.append((prec, rec_, f1))
+        fold_prf.append(score_fold(rec, cm))
         oas.append(rec["oa"])
         aas.append(rec["aa"])
         per_fold.append(rec)
 
+    return summarize_folds(head, class_ids, confusion, per_fold, fold_prf, oas, aas, len(folds))
+
+
+def score_fold(rec: dict, cm: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Fill one fold record's OA / AA / macro precision, recall, F1 from its confusion matrix.
+
+    Returns the per-class ``(precision, recall, f1)`` arrays, which :func:`summarize_folds`
+    needs for the per-class mean / std. Shared by :func:`evaluate_folds` (tile heads) and
+    :mod:`eodino.road_decoder` (pixel-level road decoder), so both write the same JSON.
+    """
+    _, rec["oa"], rec["aa"] = _accuracies(cm)
+    prec, rec_, f1 = _prf(cm)
+    # Macro = plain mean over the classes present in this fold's test set. Macro recall
+    # is the same number as AA; micro precision / recall / F1 all equal OA (single label).
+    rec["precision"], rec["recall"], rec["f1"] = (float(np.nanmean(v)) for v in (prec, rec_, f1))
+    return prec, rec_, f1
+
+
+def summarize_folds(head: str, class_ids: list[int], confusion: np.ndarray, per_fold: list[dict],
+                    fold_prf: list, oas: list[float], aas: list[float], n_folds: int) -> dict:
+    """The JSON-friendly summary written to ``metrics.json``, from what the fold loop collected.
+
+    ``confusion`` is pooled over the scored folds; ``per_fold`` has one record per fold
+    (skipped ones included); ``fold_prf`` / ``oas`` / ``aas`` hold one entry per SCORED fold.
+    """
     if not oas:
         raise ValueError("no fold could be scored (every fold was skipped); see per-fold reasons: "
                          + "; ".join(f"fold {r['fold']}: {r['skipped']}" for r in per_fold))
@@ -358,7 +380,7 @@ def evaluate_folds(
         **macro,
         **by_class,
         "per_fold": per_fold,
-        "n_folds": len(folds),
+        "n_folds": n_folds,
         "n_folds_scored": len(oas),
         "class_ids": class_ids,
         "class_accuracy": [None if np.isnan(a) else float(a) for a in per_class],

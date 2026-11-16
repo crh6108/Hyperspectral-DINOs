@@ -4,7 +4,7 @@ roads -- the road-detection subset of the HS benchmark and the binary road masks
 Used by ``--head road``:
   * :func:`parse_subset` reads ``configs/HS-SingleScene-RoadDet.txt`` (``Scene (road class id)``);
   * :func:`folder_candidates` / :data:`KNOWN_FILES` say where a scene's files live in S3
-    (``HS-SingleScene/<Scene>/``, laid out like the Hugging Face repo Tanishq165/HSI_Datasets);
+    (``HS-Benchmarks/<Scene>/``, laid out like the Hugging Face repo Tanishq165/HSI_Datasets);
   * :func:`road_masks` / :func:`save_road_masks` turn the head's per-patch predictions into a
     binary road mask and draw it next to the ground-truth road mask.
 
@@ -18,7 +18,9 @@ from pathlib import Path
 import numpy as np
 
 SUBSET_FILE = Path(__file__).resolve().parents[2] / "configs" / "HS-SingleScene-RoadDet.txt"
-S3_FOLDER = "HS-SingleScene"
+# Where the full benchmark cubes + GT live: s3://<bucket>/<prefix>/HS-Benchmarks/<Scene>/<cube>.mat + <gt>.mat.
+# (HS-SingleScene/ holds only 7 older flat files with reduced 7-class Houston labels; HS-RoadDet/ is empty.)
+S3_FOLDER = "HS-Benchmarks"
 
 # Scene folder -> (cube file, GT file), as named in the Hugging Face repo. Used only when the
 # bucket cannot be listed (no s3:ListBucket); otherwise the real file names are read from S3.
@@ -51,7 +53,7 @@ def canonical(name: str) -> str:
     """'Pavia_center' -> 'Pavia_Center' (the repo's folder name); unknown names pass through."""
     return _CANON.get(_norm(name), name.strip().replace(" ", "_"))
 
-
+# parse_subset is the function that grabs the road class number from each file
 def parse_subset(text: str) -> dict[str, int]:
     """``{scene: road class id}`` from the subset file. Lines without ``(n)`` and ``#`` comments are skipped."""
     out: dict[str, int] = {}
@@ -69,7 +71,7 @@ def load_subset(path: str | Path = SUBSET_FILE) -> dict[str, int]:
 
 
 def folder_candidates(scene: str) -> list[str]:
-    """Folder spellings to try under ``HS-SingleScene/`` (Hugging Face shows 'Pavia Center', its README 'Pavia_Center')."""
+    """Folder spellings to try under ``HS-Benchmarks/`` (the bucket has 'Pavia Center'; the Hugging Face README says 'Pavia_Center')."""
     c = canonical(scene)
     return list(dict.fromkeys([c, c.replace("_", " ")]))
 
@@ -91,6 +93,20 @@ def road_masks(pred_tiles: np.ndarray, grid: tuple[int, int], patch: int,
         raise ValueError(f"{pred_tiles.shape} predictions / {gt.shape} labels do not fit a {gh}x{gw} grid of {patch}px patches")
     up = lambda a: np.repeat(np.repeat(a.reshape(gh, gw), patch, axis=0), patch, axis=1)  # noqa: E731
     return {"pred": up(pred_tiles == road_class), "gt": gt == road_class, "scored": up(pred_tiles >= 0)}
+
+
+def pixel_road_masks(pred_px: np.ndarray, scored_px: np.ndarray, gt: np.ndarray,
+                     road_class: int) -> dict[str, np.ndarray]:
+    """Road masks from a per-PIXEL prediction (the ``--head road`` decoder): same keys as :func:`road_masks`.
+
+    ``pred_px``: ``(H, W)`` ``1`` road / ``0`` not road, ``-1`` where the pixel was never predicted
+    (outside every test patch). ``scored_px``: ``(H, W)`` bool, the labeled test pixels the metrics
+    count. ``scored`` here is every PREDICTED pixel (not only labeled ones), so the picture shows the
+    decoder's full output; the grey "unscored" colour then only marks pixels it never predicted.
+    """
+    if not (pred_px.shape == scored_px.shape == gt.shape):
+        raise ValueError(f"{pred_px.shape} predictions / {scored_px.shape} scored / {gt.shape} labels differ")
+    return {"pred": pred_px == 1, "gt": gt == road_class, "scored": pred_px >= 0}
 
 
 # compare-image colours (RGB)

@@ -17,8 +17,11 @@ images (local folder, or ARL GovCloud S3 via pca_dataset.sync -> aws.sync_prefix
         │
         ├─ feature_pca         picture panels: [input | PCA overlay | KMeans mask]
         └─ tiling.patch_labels + tiling.make_folds   -> labels per patch, train/test/CV
-              └─ metrics.evaluate_folds  fit head (mlp | logreg | kmeans) on train
-                                         patches, score on test -> metrics.json / .png
+              ├─ metrics.evaluate_folds  fit head (mlp | logreg | kmeans) on train
+              │                          patches, score on test -> metrics.json / .png
+              └─ --head road: road_decoder.evaluate_road   upsample patch tokens -> pixels,
+                                         fuse with the pixels' spectral values, MLP(2) per pixel;
+                                         scored per PIXEL -> same metrics.json layout + road masks
 ```
 
 Dimensionality reduction (hyperspectral bands → 3 channels) is NOT done by this package —
@@ -34,6 +37,8 @@ either a separate body of code publishes PCA tiles to the ARL bucket, or
 | `backbone.py` | DINOv2 ViT + features | `load_backbone`, `patch_features`, `grid_shape`, `interp_pos_embed` |
 | `feature_pca.py` | **FEATURE PCA** + picture panels | `road_mask`, `cluster_colormap`, `to_overlay`, `save_panel` |
 | `metrics.py` | Heads, fold scoring, report | `evaluate_folds`, `build_head`, `KMeansHead`, `MseAccumulator`, `save_report` |
+| `road_decoder.py` | `--head road`: pixel-level upsampling decoder with spectral fusion | `RoadDecoder`, `evaluate_road`, `predict_scene` |
+| `roads.py` | Road subset file, binary road masks | `load_subset`, `pixel_road_masks`, `save_road_masks` |
 | `ssl_dataset.py` | Bridge images → upstream SSL | `register`, `make_dataset_class` |
 
 ## One PCA in this repo — do not conflate with the input reduction

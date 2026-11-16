@@ -250,10 +250,18 @@ def test_road_head_saves_binary_masks_per_scene():
         assert pred.shape == gt_png.shape == cropped.shape == (196, 126)
         assert set(np.unique(pred)) <= {0, 255} and set(np.unique(gt_png)) <= {0, 255}
         assert ((gt_png == 255) == (cropped == 7)).all()          # GT mask is exactly the road class
-        assert (pred == 255).any()                                # predicted some road, in patch-sized blocks
-        assert pred[:14, :14].min() == pred[:14, :14].max()
+        assert (pred == 255).any()                                # predicted some road
         assert (out / "road_compare.png").exists() and (out / "road_pred.npy").exists()
-        assert json.loads((out / "metrics.json").read_text())["road_class"] == 7   # normal metrics still written
+        s = json.loads((out / "metrics.json").read_text())
+        assert s["road_class"] == 7                               # normal metrics still written
+        # decoder run: scored per PIXEL as road / not-road, not per tile
+        assert s["metric_unit"] == "pixel" and s["class_ids"] == [0, 7] and s["n_folds_scored"] == 3
+        assert s["n_scored_px"] == sum(map(sum, s["confusion_matrix"])) > 0
+        assert s["road_decoder"]["upsample_factors"] == [2, 7] and s["road_decoder"]["spectral_channels"] == 3
+        assert s["overall_accuracy"] > 0.95, s["overall_accuracy"]
+        assert s["class_accuracy"][1] > 0.95                      # road recall (class 7)
+        # every pixel was in some test patch under CV, so the mask covers the whole scene
+        assert (np.load(out / "road_pred.npy").shape == cropped.shape)
         # a class that is not in the GT, or no class at all, is refused before the model loads
         for extra in (["--road-class", "99"], []):
             sys.argv = base + extra

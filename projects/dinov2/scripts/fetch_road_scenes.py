@@ -1,7 +1,7 @@
 """
 Download the road-detection subset (configs/HS-SingleScene-RoadDet.txt) from S3.
 
-  s3://<bucket>/crh6108/HS-SingleScene/<Scene>/<cube>.mat + <gt>.mat   ->   <out>/<Scene>/
+  s3://<bucket>/crh6108/HS-Benchmarks/<Scene>/<cube>.mat + <gt>.mat   ->   <out>/<Scene>/
 
 File names are read from the bucket when it can be listed; without s3:ListBucket the
 Hugging Face names (eodino.roads.KNOWN_FILES, then data.mat / gt.mat) are tried instead.

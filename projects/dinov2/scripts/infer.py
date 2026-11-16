@@ -59,8 +59,11 @@ def parse_args():
     p.add_argument("--head", choices=list(metrics.HEADS), default="mlp",
                    help="what is trained on the train patches: 'mlp' (small neural net, "
                         "default), 'logreg' (logistic regression), 'kmeans' "
-                        "(clusters named by the train labels), or 'road' (fixed MLP with "
-                        "one hidden layer of 2 units; ignores --mlp-hidden)")
+                        "(clusters named by the train labels), or 'road': an upsampling "
+                        "segmentation decoder that turns the patch embeddings into per-PIXEL "
+                        "features, fuses each pixel's spectral values with them, and classifies "
+                        "with an MLP whose one hidden layer has 2 units (road vs not-road, scored "
+                        "per pixel; ignores --mlp-hidden)")
     p.add_argument("--mlp-hidden", default="512,128",
                    help="hidden-layer widths for --head mlp, comma-separated")
     p.add_argument("--split", nargs=3, type=float, default=[70, 30, 1],
@@ -80,8 +83,12 @@ def parse_args():
                         "uses the smaller cluster; k>2 colours every cluster.")
     p.add_argument("--road-class", type=int, default=None,
                    help="GT class id of the road class. With --head road this is required: the "
-                        "predicted road patches are saved as a binary mask (road_pred.png) next "
+                        "predicted road pixels are saved as a binary mask (road_pred.png) next "
                         "to the ground-truth one (road_gt.png) and a comparison (road_compare.png)")
+    p.add_argument("--decoder-steps", type=int, default=300,
+                   help="--head road: optimizer steps of the upsampling decoder, per fold")
+    p.add_argument("--decoder-width", type=int, default=64,
+                   help="--head road: channels of the decoder's first layer (later stages halve it)")
     p.add_argument("--out", default="outputs/infer", help="output folder")
     return p.parse_args()
 
@@ -127,9 +134,14 @@ def main():
     hidden = parse_hidden(args.mlp_hidden)
     if args.head == "road" and (args.road_class is None or not args.labels):
         raise SystemExit("--head road needs --labels and --road-class <GT class id of the road class>")
+    if args.decoder_steps < 1 or args.decoder_width < 4:
+        raise SystemExit("--decoder-steps must be >= 1 and --decoder-width >= 4")
 
     ds = dataset.PCATileDataset(args.data, patch_size=args.patch_size, s3_prefix=args.s3_prefix)
     n = len(ds) if args.limit <= 0 else min(args.limit, len(ds))
+    if args.head == "road" and n != 1:
+        raise SystemExit(f"--head road works on one scene at a time; --data holds {n} image(s) "
+                         "(give it a single scene, or use --limit 1)")
 
     # ---- ground truth (optional) ------------------------------------------------
     gt_cache, class_ids = {}, []
@@ -159,7 +171,7 @@ def main():
     # ---- per-image loop ------------------------------------------------------------
     mse = metrics.MseAccumulator()                 # picture-reconstruction error
     crops, Xs, ys, purities = [], [], [], []       # collected over the labeled images
-    gts_cropped = []                               # each labeled image's cropped GT raster
+    gts_cropped, images = [], []                   # each labeled image's cropped GT raster / cropped picture
     labeled_px_removed = 0                         # labeled pixels lost to border cropping
     for i in range(n):
         tensor, meta = ds[i]                       # tensor for the model; meta carries the image
@@ -195,6 +207,7 @@ def main():
                 labels, purity = tiling.patch_labels(gt_c, args.patch_size, class_ids)
                 crops.append(crop)
                 gts_cropped.append(gt_c)
+                images.append(image)
                 Xs.append(tokens.cpu().numpy().astype(np.float32))
                 ys.append(labels)
                 purities.append(purity)
@@ -210,10 +223,22 @@ def main():
     # ---- split the patches, fit the head, score it ---------------------------------
     X, y, purity = np.concatenate(Xs), np.concatenate(ys), np.concatenate(purities)
     pred_tiles = np.full(len(y), -1, dtype=np.int64)           # predicted class per scored patch
+    road_px = None                                             # --head road: (pred_px, scored_px) rasters
     try:
         folds = tiling.make_folds(len(y), train_w, test_w, cv, args.seed)
-        summary = metrics.evaluate_folds(X, y, folds, class_ids, args.head, hidden, args.seed,
-                                         pred_out=pred_tiles)
+        if args.head == "road":
+            # Upsampling decoder: patch embeddings + the pixels' own spectral values -> a road
+            # decision per PIXEL (scored per pixel; the patch split above decides train vs test).
+            from eodino import road_decoder
+            cfg = road_decoder.DecoderConfig(width=args.decoder_width, steps=args.decoder_steps,
+                                             seed=args.seed)
+            summary, pred_px, scored_px = road_decoder.evaluate_road(
+                X, images[0], gts_cropped[0], crops[0].grid, args.patch_size, args.road_class,
+                folds, cfg)
+            road_px = (pred_px, scored_px)
+        else:
+            summary = metrics.evaluate_folds(X, y, folds, class_ids, args.head, hidden, args.seed,
+                                             pred_out=pred_tiles)
     except ValueError as e:
         raise SystemExit(f"scoring failed: {e}")
 
@@ -245,15 +270,14 @@ def main():
     }))
 
     if args.head == "road":
-        if len(crops) != 1:
-            raise SystemExit("--head road saves one mask per scene; give --data a single scene image")
-        masks = roads.road_masks(pred_tiles, crops[0].grid, args.patch_size,
-                                 gts_cropped[0], args.road_class)
+        pred_px, scored_px = road_px
+        masks = roads.pixel_road_masks(pred_px, scored_px, gts_cropped[0], args.road_class)
         roads.save_road_masks(masks, out_dir, args.road_class)
         summary["road_class"] = args.road_class
         (out_dir / "metrics.json").write_text(json.dumps(summary, indent=2))
         print(f"Road masks (class {args.road_class}) -> {out_dir}/road_pred.png, road_gt.png, road_compare.png")
 
+    unit = "pixels" if summary.get("metric_unit") == "pixel" else "tiles"
     spread = lambda m, s: f"{m:.4f}" if s is None else f"{m:.4f} ± {s:.4f}"   # noqa: E731
     print(f"OA {spread(summary['overall_accuracy'], summary['oa_std'])} | "
           f"AA {spread(summary['average_accuracy'], summary['aa_std'])} | "
@@ -261,7 +285,7 @@ def main():
           f"R {spread(summary['recall'], summary['recall_std'])} | "
           f"F1 {spread(summary['f1'], summary['f1_std'])} | "
           f"{summary['n_folds_scored']}/{summary['n_folds']} fold(s) | "
-          f"{summary['n_scored_tiles']:,} test tiles | "
+          f"{summary['n_scored_px' if unit == 'pixels' else 'n_scored_tiles']:,} test {unit} | "
           f"{info['removed_px']:,} px cropped ({info['removed_pct']:.1f}%) -> {report}")
 
 

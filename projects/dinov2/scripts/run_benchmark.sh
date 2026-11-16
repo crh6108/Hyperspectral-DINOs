@@ -21,9 +21,11 @@
 #
 # Options (all optional)
 #   --head mlp|logreg|kmeans|road   what is trained on the train patches (default mlp).
-#                              road = tiny 2-unit MLP on the road-detection subset (see above):
-#                              scored as usual, plus per-scene road_pred.png / road_gt.png /
-#                              road_compare.png (binary road mask vs ground truth)
+#                              road = upsampling segmentation decoder on the road-detection subset:
+#                              DINO patch embeddings are upsampled to pixel resolution, fused with
+#                              each pixel's spectral values, and classified by an MLP with a 2-unit
+#                              hidden layer. Scored PER PIXEL (road vs labeled not-road), plus
+#                              per-scene road_pred.png / road_gt.png / road_compare.png
 #   --split "TRAIN TEST CV"    patch ratio + 1 for CV / 0 for one split  (default "70 30 1")
 #   --patch N                  DINOv2 patch size = tile size in pixels   (default 14)
 #   --ckpt FILE                local weights. Omit to download Meta's weights (needs internet;
@@ -75,7 +77,7 @@ OUT=outputs/$NAME                    # everything for this run lands here
 
 # ---- 1. prepare the scenes (crop to whole patches; writes tiling.json) --------------
 # --head road: the road-detection subset (configs/HS-SingleScene-RoadDet.txt) is fetched from
-# S3 HS-SingleScene/ and prepared into its own folders; each scene also gets binary road masks.
+# S3 HS-Benchmarks/ and prepared into its own folders; each scene also gets binary road masks.
 RAW=data/hs_raw; BENCH=data/hs_bench; ROAD_SUBSET=configs/HS-SingleScene-RoadDet.txt
 prep_arg=()
 if [ "$HEAD" = road ]; then
