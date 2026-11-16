@@ -64,7 +64,8 @@ def synthetic_scene(h=203, w=131, seed=0):
     return img, gt
 
 
-def run_scene(tmp, name, patch=14, head="logreg", split=("70", "30", "1"), seed=0, h=203, w=131, trial="trial"):
+def run_scene(tmp, name, patch=14, head="logreg", split=("70", "30", "1"), seed=0, h=203, w=131, trial="trial",
+              extra=()):
     prep = load_script("prepare_hs_benchmarks")
     infer = load_script("infer")
     img, gt = synthetic_scene(h, w)
@@ -75,9 +76,40 @@ def run_scene(tmp, name, patch=14, head="logreg", split=("70", "30", "1"), seed=
     out = Path(tmp) / "out" / trial / name
     sys.argv = ["infer.py", "--data", str(root / "tiles"), "--labels", str(root / "labels"),
                 "--patch-size", str(patch), "--head", head, "--mlp-hidden", "16",
-                "--split", *split, "--seed", str(seed), "--out", str(out)]
+                "--split", *split, "--seed", str(seed), "--out", str(out), *extra]
     infer.main()
     return info, out
+
+
+def test_random_init_flag_loads_nothing_and_is_recorded():
+    seen = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        def fake_load(*a, **k):
+            seen.update(k)
+            return FakeViT(14).eval()
+        info, out = run_scene(tmp, "S", split=("70", "30", "0"), extra=["--random-init"])
+        # run_scene installs its own stand-in loader, so check what infer asked for via a second pass
+        infer = load_script("infer")
+        backbone.load_backbone = fake_load
+        sys.argv = ["infer.py", "--data", str(Path(tmp) / "bench" / "S" / "tiles"), "--labels",
+                    str(Path(tmp) / "bench" / "S" / "labels"), "--head", "logreg", "--split", "70", "30", "0",
+                    "--random-init", "--out", str(Path(tmp) / "out2")]
+        infer.main()
+        assert seen.get("random_init") is True and "checkpoint" not in seen   # no weights file requested
+        s = json.loads((out / "metrics.json").read_text())
+        assert s["weights"] == "random init (untrained)"
+        # a random init and a checkpoint contradict each other: refused before the model loads
+        calls = []
+        backbone.load_backbone = lambda *a, **k: calls.append(1) or FakeViT()
+        sys.argv = ["infer.py", "--data", str(Path(tmp) / "bench" / "S" / "tiles"), "--labels",
+                    str(Path(tmp) / "bench" / "S" / "labels"), "--random-init", "--checkpoint", "x.pth"]
+        try:
+            infer.main()
+        except SystemExit as e:
+            assert isinstance(e.code, str) and "random-init" in e.code
+        else:
+            raise AssertionError("expected SystemExit")
+        assert not calls
 
 
 def test_prepare_scene_crops_and_reports():
@@ -97,6 +129,24 @@ def test_prepare_scene_crops_and_reports():
         (root / "tiles" / "S_t0.png").write_bytes(b"x")
         prep.prepare_scene(img, gt, 14, root, "S")
         assert not (root / "tiles" / "S_t0.png").exists()
+
+
+def test_prepare_handles_band_first_cubes_and_files_with_several_arrays():
+    prep = load_script("prepare_hs_benchmarks")
+    cube = np.random.default_rng(0).random((6, 20, 30)).astype(np.float32)        # (B, H, W) like Muufl / Trento
+    assert prep.orient_cube(cube, (20, 30)).shape == (20, 30, 6)
+    assert prep.orient_cube(np.moveaxis(cube, 0, -1), (20, 30)).shape == (20, 30, 6)   # already (H, W, B): untouched
+    both = {"data": cube, "gt": cube.copy()}                                      # like the WHU-Hi cube files
+    assert prep.pick(both, 3, "x", prefer=("data",)) is both["data"]
+    gts = {"data": np.zeros((20, 30)), "gt": np.ones((20, 30))}                   # ... and their GT files
+    assert prep.pick(gts, 2, "x", prefer=("gt",)) is gts["gt"]
+    try:
+        prep.pick(gts, 2, "x")                                                    # ambiguous and no preference: refuse
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError")
+    assert prep.pick({"only": cube}, 3, "x") is cube                              # the single-array case is unchanged
 
 
 def test_infer_end_to_end_cv_and_workbook():

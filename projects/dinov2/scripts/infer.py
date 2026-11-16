@@ -52,6 +52,9 @@ def parse_args():
     p.add_argument("--model", default="dinov2_vitl14", help="DINOv2 architecture name")
     p.add_argument("--checkpoint", default=None,
                    help="local weights file. Leave out to download Meta's official weights.")
+    p.add_argument("--random-init", action="store_true",
+                   help="use the backbone's RANDOM initial weights (untrained control): nothing is "
+                        "downloaded or loaded. Cannot be combined with --checkpoint. Seeded by --seed.")
     p.add_argument("--patch-size", type=int, default=14, choices=[1, 2, 7, 14],
                    help="ViT patch size (the 'tile' size in pixels). Only 14 has official "
                         "weights; other sizes need a matching --checkpoint.")
@@ -134,6 +137,8 @@ def main():
     hidden = parse_hidden(args.mlp_hidden)
     if args.head == "road" and (args.road_class is None or not args.labels):
         raise SystemExit("--head road needs --labels and --road-class <GT class id of the road class>")
+    if args.random_init and args.checkpoint:
+        raise SystemExit("--random-init uses untrained weights, so it cannot be combined with --checkpoint")
     if args.decoder_steps < 1 or args.decoder_width < 4:
         raise SystemExit("--decoder-steps must be >= 1 and --decoder-width >= 4")
 
@@ -160,9 +165,15 @@ def main():
         raise SystemExit(f"--road-cluster must be in [0, {k - 1}] for k={k}")
 
     # ---- model --------------------------------------------------------------------
-    model = backbone.load_backbone(args.model, checkpoint=args.checkpoint, patch_size=args.patch_size)
+    if args.random_init:
+        import torch
+        torch.manual_seed(args.seed)                  # repeatable random initial weights
+        model = backbone.load_backbone(args.model, patch_size=args.patch_size, random_init=True)
+        weights = "random init (untrained)"
+    else:
+        model = backbone.load_backbone(args.model, checkpoint=args.checkpoint, patch_size=args.patch_size)
+        weights = args.checkpoint or "Meta official weights"
     out_dir = Path(args.out)
-    weights = args.checkpoint or "Meta official weights"
     print(f"Running {args.model} ({weights}) over {n} image(s) -> {out_dir}")
     if class_ids:
         print(f"Scoring: {len(class_ids)} classes {class_ids}; head={args.head}; "

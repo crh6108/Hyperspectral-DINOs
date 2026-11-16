@@ -37,6 +37,7 @@ def load_backbone(
     checkpoint: Optional[str | Path] = None,
     device: Optional[torch.device] = None,
     patch_size: int = 14,
+    random_init: bool = False,
 ) -> torch.nn.Module:
     """Load a DINOv2 ViT in eval mode (frozen: used only to extract features).
 
@@ -52,11 +53,16 @@ def load_backbone(
                  pretrained weights, so ``checkpoint=None`` with ``patch_size != 14``
                  will fail on the strict weight load — pass a matching local
                  ``checkpoint`` for other patch sizes.
+    random_init: build the architecture with its RANDOM initial weights and load nothing (no
+                 download, no file): the untrained-backbone control. Cannot be combined with
+                 ``checkpoint``. Seed torch first (``torch.manual_seed``) for a repeatable init.
     """
     device = device or device_auto()
+    if random_init and checkpoint is not None:
+        raise ValueError("random_init builds untrained weights; it cannot be combined with a checkpoint")
 
-    if checkpoint is not None:
-        # Build the empty architecture locally; the weights come from the file below.
+    if checkpoint is not None or random_init:
+        # Build the empty architecture locally; the weights come from the file below (or stay random).
         model = torch.hub.load(
             str(SUBMODULE), name, source="local", pretrained=False, patch_size=patch_size)
     else:

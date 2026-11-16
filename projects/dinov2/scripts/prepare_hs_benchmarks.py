@@ -57,12 +57,27 @@ def read_mat(path: Path) -> dict[str, np.ndarray]:
             return {k: np.asarray(h[k]).T for k in h if not k.startswith("#")}
 
 
-def pick(arrs: dict[str, np.ndarray], ndim: int, what: str) -> np.ndarray:
-    """The one array in the file with ``ndim`` dimensions (cube = 3, labels = 2)."""
-    c = [v for v in arrs.values() if v.ndim == ndim]
-    if len(c) != 1:
-        raise ValueError(f"{what}: expected one {ndim}-D array, found {[v.shape for v in arrs.values()]}")
-    return c[0]
+def pick(arrs: dict[str, np.ndarray], ndim: int, what: str, prefer: tuple[str, ...] = ()) -> np.ndarray:
+    """The array in the file with ``ndim`` dimensions (cube = 3, labels = 2).
+
+    Normally exactly one array fits. A file that carries several (the WHU-Hi files hold both a
+    ``data`` and a ``gt`` array) is resolved by the first name in ``prefer`` that is among them.
+    """
+    c = {k: v for k, v in arrs.items() if v.ndim == ndim}
+    if len(c) == 1:
+        return next(iter(c.values()))
+    named = [k for k in prefer if k in c]
+    if named:
+        return c[named[0]]
+    raise ValueError(f"{what}: expected one {ndim}-D array (or one named {list(prefer)}), "
+                     f"found { {k: v.shape for k, v in arrs.items()} }")
+
+
+def orient_cube(cube: np.ndarray, gt_shape: tuple[int, int]) -> np.ndarray:
+    """Return the cube as (H, W, B). Some files (Muufl, Trento) store it band-first, (B, H, W)."""
+    if cube.shape[:2] != gt_shape and cube.shape[1:] == gt_shape:
+        return np.moveaxis(cube, 0, -1)
+    return cube
 
 
 def cube_to_pca_rgb(cube: np.ndarray) -> np.ndarray:
@@ -136,12 +151,14 @@ def main():
 
     rows = []
     for scene, (cube_f, gt_f) in scenes.items():
-        cube = pick(read_mat(Path(args.raw) / cube_f), 3, cube_f)
-        img = cube_to_pca_rgb(cube)
+        cube = pick(read_mat(Path(args.raw) / cube_f), 3, cube_f, prefer=("data",))
         gt = None
         if gt_f: # If it has a ground truth
             # using the base file path, append a /data to it. read_mat(path, 2, gt_file)
-            gt = np.rint(pick(read_mat(Path(args.raw) / gt_f), 2, gt_f)).astype(np.int64)
+            gt = np.rint(pick(read_mat(Path(args.raw) / gt_f), 2, gt_f, prefer=("gt",))).astype(np.int64)
+            cube = orient_cube(cube, gt.shape)              # band-first cubes -> (H, W, B)
+        img = cube_to_pca_rgb(cube)
+        if gt is not None:
             assert gt.shape == img.shape[:2], f"{scene}: GT {gt.shape} != cube {img.shape[:2]}"
         info = prepare_scene(img, gt, args.patch_size, Path(args.out) / scene, scene)
         rows.append((scene, info, "no GT" if gt is None else f"{len(np.unique(gt[gt > 0]))} classes"))

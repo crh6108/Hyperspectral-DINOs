@@ -37,6 +37,9 @@
 #                              the long schedule in configs/ssl_scratch_vitl14.yaml. Cannot be
 #                              combined with --ckpt. Scoring is unchanged: the new backbone is
 #                              frozen and the head is trained on its embeddings as usual.
+#   --random                   score a RANDOMLY initialised backbone with no training at all (the
+#                              control for --scratch). Cannot be combined with --ssl / --scratch /
+#                              --ckpt. The random init is seeded by --seed.
 #   --seed N                  split seed                                (default 0)
 #   --no-push                  keep everything local (no S3 upload)
 #   --push-weights             also upload the SSL weights to weights/<run_name>
@@ -51,7 +54,7 @@ NAME=${1:?usage: run_benchmark.sh <run_name> [options]   (see the header of this
 shift
 
 # ---- defaults, then options --------------------------------------------------------
-HEAD=mlp; SPLIT="70 30 1"; PATCH=14; CKPT=""; SSL=0; SCRATCH=0; SEED=0; PUSH=1; PUSH_WEIGHTS=0
+HEAD=mlp; SPLIT="70 30 1"; PATCH=14; CKPT=""; SSL=0; SCRATCH=0; RANDINIT=0; SEED=0; PUSH=1; PUSH_WEIGHTS=0
 SSL_BATCH=${SSL_BATCH:-8}            # per-GPU SSL batch; the config's 16 runs out of memory on a 15 GB T4
 NOGT_K=${NOGT_K:-13}                 # picture clusters for a scene with no labels (KSC's published class count)
 PY=${PY:-.venv/bin/python}           # python to use; override with PY=python
@@ -64,6 +67,7 @@ while [ $# -gt 0 ]; do
     --seed)         SEED=$2; shift 2 ;;
     --ssl)          SSL=1; shift ;;
     --scratch)      SSL=1; SCRATCH=1; shift ;;        # scratch is SSL, from random weights
+    --random)       RANDINIT=1; shift ;;              # random weights, NO training at all (control)
     --no-push)      PUSH=0; shift ;;
     --push-weights) PUSH_WEIGHTS=1; shift ;;
     *) echo "unknown option: $1 (see the header of this file)"; exit 2 ;;
@@ -71,6 +75,10 @@ while [ $# -gt 0 ]; do
 done
 if [ "$SCRATCH" = 1 ] && [ -n "$CKPT" ]; then            # contradictory: check before anything slow runs
   echo "--scratch trains from random weights, so it cannot take --ckpt (drop one; --ssl --ckpt warm-starts instead)"
+  exit 2
+fi
+if [ "$RANDINIT" = 1 ] && { [ "$SSL" = 1 ] || [ -n "$CKPT" ]; }; then
+  echo "--random scores an UNTRAINED backbone, so it cannot be combined with --ssl / --scratch / --ckpt"
   exit 2
 fi
 OUT=outputs/$NAME                    # everything for this run lands here
@@ -105,6 +113,7 @@ if [ "$SSL" = 1 ]; then
 fi
 ckpt_arg=()
 [ -n "$CKPT" ] && ckpt_arg=(--checkpoint "$CKPT")        # no --checkpoint = Meta's weights from the hub
+[ "$RANDINIT" = 1 ] && ckpt_arg=(--random-init)          # untrained backbone: nothing loaded at all
 
 # ---- 3. score every scene ------------------------------------------------------------------
 failed=()
