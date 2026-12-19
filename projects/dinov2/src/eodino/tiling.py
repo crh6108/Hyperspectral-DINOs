@@ -1,34 +1,27 @@
 """
-tiling — cut a scene down to a whole number of patches, then split those patches.
+tiling -- cut a scene down to a whole number of patches.
 
 DINOv2 looks at an image as a grid of square PATCHES (``--patch-size`` x ``--patch-size``
 pixels, 14 for the official weights). In this project one TILE is exactly one patch:
-one cell of that grid, one embedding vector, one label, one train-or-test assignment.
+one cell of that grid, one embedding vector.
 
-The steps, in the order they happen:
-
-  1. :func:`crop_box`      trim border rows/cols so height and width divide by the patch
-                           size (centered: the odd pixel goes to the bottom/right).
-  2. :func:`patch_labels`  turn a per-pixel label raster into one label per patch.
-  3. :func:`split_patches` / :func:`make_folds`
-                           randomly assign patches to train / test (or to CV folds).
+  :func:`crop_box`  trims border rows/cols so height and width divide by the patch size
+                    (centered: the odd pixel goes to the bottom/right).
 
 Example (Salinas, patch 14): 512x217 -> crop rows 4 top / 4 bottom, cols 3 left / 4 right
--> 504x210 -> a 36x15 grid = 540 tiles -> 70:30 split = 378 train / 162 test.
+-> 504x210 -> a 36x15 grid = 540 tiles.
+
+The old per-patch labels and the random train/test split / CV folds over patches were retired
+when evaluation became leave-one-scene-out (see ``eodino.road_decoder.loso_folds``); they are
+kept in ``Old/src/eodino/tiling.py``.
 
 Pure numpy: no torch, no sklearn, so it is easy to test on any machine.
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
-from fractions import Fraction
 
 import numpy as np
-
-# A patch needs at least this share of its pixels labeled to get a label of its own.
-# Below it, the patch is "unlabeled" and is ignored by training and scoring.
-MIN_LABELED_FRAC = 0.5
 
 
 # --------------------------------------------------------------------------- #
@@ -128,84 +121,3 @@ def summarize_crops(crops: list[Crop], prepared: dict | None = None) -> dict:
         "removed_px": removed,
         "removed_pct": round(100.0 * removed / original_px, 3),
     }
-
-
-# --------------------------------------------------------------------------- #
-# 2. Per-patch labels
-# --------------------------------------------------------------------------- #
-def patch_labels(gt: np.ndarray, patch: int, class_ids) -> tuple[np.ndarray, np.ndarray]:
-    """Per-pixel label raster -> one label per patch (majority vote).
-
-    ``gt`` is an already-cropped ``(H, W)`` int raster (0 = unlabeled); ``H`` and ``W``
-    must divide by ``patch``. Returns two flat arrays of length ``grid_rows * grid_cols``
-    in row-major order, which is the same order as DINOv2's patch tokens:
-
-      * ``labels`` : the most common class id among the patch's labeled pixels (ties go
-                     to the lowest id), or ``-1`` if fewer than ``MIN_LABELED_FRAC`` of
-                     the patch's pixels are labeled.
-      * ``purity`` : the share of the labeled pixels that belong to that winning class
-                     (1.0 = the patch is all one class). Mixed patches cap the accuracy
-                     any model can reach, so this is reported next to the results.
-    """
-    if gt.shape[0] % patch or gt.shape[1] % patch:
-        raise ValueError(f"label raster {gt.shape} is not a multiple of patch {patch}; crop it first")
-    gh, gw = gt.shape[0] // patch, gt.shape[1] // patch
-    ids = np.asarray(sorted(int(c) for c in class_ids))
-    # For every class, count its pixels inside each patch:
-    # reshape(gh, patch, gw, patch) groups the pixels of each patch together, and
-    # summing over axes 1 and 3 collapses each patch to a single number.
-    counts = np.stack([(gt == c).reshape(gh, patch, gw, patch).sum(axis=(1, 3)) for c in ids])
-    total = counts.sum(axis=0)                       # labeled pixels per patch
-    winner = counts.argmax(axis=0)                   # index of the majority class
-    ok = (total > 0) & (total / patch ** 2 >= MIN_LABELED_FRAC)
-    labels = np.where(ok, ids[winner], -1).astype(np.int64)
-    purity = np.where(ok, counts.max(axis=0) / np.maximum(total, 1), 0.0)
-    return labels.reshape(-1), purity.reshape(-1)
-
-
-# --------------------------------------------------------------------------- #
-# 3. Train / test split and CV folds
-# --------------------------------------------------------------------------- #
-def _test_share(train: float, test: float) -> Fraction:
-    """Exact test fraction from a ratio like 70:30 (Fractions avoid float rounding)."""
-    train, test = Fraction(str(train)), Fraction(str(test))
-    if train <= 0 or test <= 0:
-        raise ValueError(f"split ratio must be positive, got {train}:{test}")
-    return test / (train + test)
-
-
-def split_patches(n: int, train: float, test: float, seed: int = 0) -> tuple[np.ndarray, np.ndarray]:
-    """Randomly assign ``n`` patches to train and test, as close to ``train:test`` as possible.
-
-    Returns ``(train_idx, test_idx)``, sorted index arrays. The test count is rounded
-    half-up, so a close call (e.g. 5 patches at 70:30 = 1.5 test) goes to TEST. Each side
-    always gets at least one patch.
-    """
-    if n < 2:
-        raise ValueError(f"need at least 2 patches to split, got {n}")
-    n_test = math.floor(n * _test_share(train, test) + Fraction(1, 2))   # round half up
-    n_test = min(max(n_test, 1), n - 1)
-    order = np.random.default_rng(seed).permutation(n)                   # random shuffle
-    return np.sort(order[n_test:]), np.sort(order[:n_test])
-
-
-def make_folds(n: int, train: float, test: float, cv: int, seed: int = 0) -> list[tuple[np.ndarray, np.ndarray]]:
-    """The list of ``(train_idx, test_idx)`` folds to evaluate.
-
-    * ``cv == 0`` : one fold, a plain random split (:func:`split_patches`).
-    * ``cv == 1`` : k-fold cross-validation with ``k = round(1 / test_share)`` (70:30 ->
-      3 folds), clamped to ``[2, n]``. Patches are shuffled once and cut into k parts of
-      near-equal size; each part is the test set once, so every patch is tested exactly once.
-    """
-    if not cv:
-        return [split_patches(n, train, test, seed)]
-    if n < 2:
-        raise ValueError(f"need at least 2 patches for CV, got {n}")
-    k = math.floor(1 / _test_share(train, test) + Fraction(1, 2))        # round half up
-    k = min(max(k, 2), n)
-    parts = np.array_split(np.random.default_rng(seed).permutation(n), k)
-    folds = []
-    for i, part in enumerate(parts):
-        rest = np.concatenate([p for j, p in enumerate(parts) if j != i])
-        folds.append((np.sort(rest), np.sort(part)))
-    return folds

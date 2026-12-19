@@ -16,12 +16,12 @@ images (local folder, or ARL GovCloud S3 via pca_dataset.sync -> aws.sync_prefix
    backbone.patch_features     whole scene once -> 1 vector per patch
         │
         ├─ feature_pca         picture panels: [input | PCA overlay | KMeans mask]
-        └─ tiling.patch_labels + tiling.make_folds   -> labels per patch, train/test/CV
-              ├─ metrics.evaluate_folds  fit head (mlp | logreg | kmeans) on train
-              │                          patches, score on test -> metrics.json / .png
-              └─ --head road: road_decoder.evaluate_road   upsample patch tokens -> pixels,
-                                         fuse with the pixels' spectral values, MLP(2) per pixel;
-                                         scored per PIXEL -> same metrics.json layout + road masks
+        └─ road_decoder.loso_folds   LEAVE ONE SCENE OUT over the 13 road scenes: for each scene,
+                                     train on the other 12 (patch tokens upsampled to pixels,
+                                     fused with the pixels' spectral values, MLP(2) per pixel),
+                                     score on the held-out scene per PIXEL
+              └─ metrics.score_fold / summarize_folds / save_report / save_loss_plot
+                                     -> metrics.json, metrics.png, loss.png, road masks
 ```
 
 Dimensionality reduction (hyperspectral bands → 3 channels) is NOT done by this package —
@@ -32,12 +32,12 @@ either a separate body of code publishes PCA tiles to the ARL bucket, or
 |--------|-------|------------------|
 | `aws.py` | Cloud I/O (ARL GovCloud) | `AwsConfig`, `sync_prefix`, `download`, `upload_dir`, `files_to_push`, `resolve_labels` |
 | `pca_dataset.py` | Resolve + sync the PCA tile source | `source_uri`, `sync`, `list_tiles` |
-| `tiling.py` | Crop to whole patches, per-patch labels, split + CV folds | `crop_box`, `patch_labels`, `split_patches`, `make_folds`, `summarize_crops` |
+| `tiling.py` | Crop to whole patches | `crop_box`, `summarize_crops` |
 | `dataset.py` | Torch dataset over images | `PCATileDataset`, `load_tile`, `find_tiles` |
 | `backbone.py` | DINOv2 ViT + features | `load_backbone`, `patch_features`, `grid_shape`, `interp_pos_embed` |
 | `feature_pca.py` | **FEATURE PCA** + picture panels | `road_mask`, `cluster_colormap`, `to_overlay`, `save_panel` |
-| `metrics.py` | Heads, fold scoring, report | `evaluate_folds`, `build_head`, `KMeansHead`, `MseAccumulator`, `save_report` |
-| `road_decoder.py` | `--head road`: pixel-level upsampling decoder with spectral fusion | `RoadDecoder`, `evaluate_road`, `predict_scene` |
+| `metrics.py` | Fold scoring, reports | `score_fold`, `summarize_folds`, `MseAccumulator`, `save_report`, `save_loss_plot` |
+| `road_decoder.py` | The road head: pixel-level upsampling decoder with spectral fusion, trained leave-one-scene-out | `RoadDecoder`, `SceneData`, `loso_folds`, `fold_summary`, `fit_decoder`, `predict_scene` |
 | `roads.py` | Road subset file, binary road masks | `load_subset`, `pixel_road_masks`, `save_road_masks` |
 | `ssl_dataset.py` | Bridge images → upstream SSL | `register`, `make_dataset_class` |
 
@@ -47,6 +47,9 @@ either a separate body of code publishes PCA tiles to the ARL bucket, or
   only. The numbers in the report come from `metrics`, not from this.
 
 ## Conventions
+- **Folds are scenes.** There is one fold per road benchmark: the decoder for fold *n* never sees
+  scene *n*'s labels, pixels or statistics (tokens and pixels are standardized with the other
+  scenes' numbers only). Old code for the random patch split and the sklearn heads is in `Old/`.
 - A **tile is one patch** (`--patch-size` pixels square). Images are cropped (centered; the
   odd pixel goes to the bottom/right) so both sides divide by the patch size, and are never
   resized. The pixels removed are recorded (`tiling.Crop.to_dict`, `tiling.json`).

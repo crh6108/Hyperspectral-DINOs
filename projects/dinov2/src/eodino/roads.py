@@ -5,8 +5,8 @@ Used by ``--head road``:
   * :func:`parse_subset` reads ``configs/HS-SingleScene-RoadDet.txt`` (``Scene (road class id)``);
   * :func:`folder_candidates` / :data:`KNOWN_FILES` say where a scene's files live in S3
     (``HS-Benchmarks/<Scene>/``, laid out like the Hugging Face repo Tanishq165/HSI_Datasets);
-  * :func:`road_masks` / :func:`save_road_masks` turn the head's per-patch predictions into a
-    binary road mask and draw it next to the ground-truth road mask.
+  * :func:`pixel_road_masks` / :func:`save_road_masks` turn the decoder's per-pixel predictions
+    into a binary road mask and draw it next to the ground-truth road mask.
 
 Pure numpy + PIL, so it is testable without torch or sklearn.
 """
@@ -79,25 +79,12 @@ def folder_candidates(scene: str) -> list[str]:
 # --------------------------------------------------------------------------- #
 # Masks
 # --------------------------------------------------------------------------- #
-def road_masks(pred_tiles: np.ndarray, grid: tuple[int, int], patch: int,
-               gt: np.ndarray, road_class: int) -> dict[str, np.ndarray]:
-    """Pixel-resolution road masks for one cropped scene.
-
-    ``pred_tiles``: ``(gh*gw,)`` predicted class id per patch, ``-1`` where the patch was not
-    scored (never in a test fold, or unlabeled). ``gt``: the cropped ``(H, W)`` label raster.
-    Returns bool ``(H, W)`` arrays: ``pred`` (predicted road), ``gt`` (true road) and
-    ``scored`` (pixels belonging to a patch the head predicted).
-    """
-    gh, gw = grid
-    if pred_tiles.shape != (gh * gw,) or gt.shape != (gh * patch, gw * patch):
-        raise ValueError(f"{pred_tiles.shape} predictions / {gt.shape} labels do not fit a {gh}x{gw} grid of {patch}px patches")
-    up = lambda a: np.repeat(np.repeat(a.reshape(gh, gw), patch, axis=0), patch, axis=1)  # noqa: E731
-    return {"pred": up(pred_tiles == road_class), "gt": gt == road_class, "scored": up(pred_tiles >= 0)}
-
-
 def pixel_road_masks(pred_px: np.ndarray, scored_px: np.ndarray, gt: np.ndarray,
                      road_class: int) -> dict[str, np.ndarray]:
-    """Road masks from a per-PIXEL prediction (the ``--head road`` decoder): same keys as :func:`road_masks`.
+    """Road masks from a per-PIXEL prediction (the ``--head road`` decoder).
+
+    Returns bool ``(H, W)`` arrays: ``pred`` (predicted road), ``gt`` (true road) and ``scored``
+    (every pixel the decoder predicted).
 
     ``pred_px``: ``(H, W)`` ``1`` road / ``0`` not road, ``-1`` where the pixel was never predicted
     (outside every test patch). ``scored_px``: ``(H, W)`` bool, the labeled test pixels the metrics

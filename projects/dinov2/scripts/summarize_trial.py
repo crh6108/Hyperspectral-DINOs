@@ -4,18 +4,19 @@ Collect every scene's metrics.json under a trial folder into ONE Excel workbook.
   python scripts/summarize_trial.py outputs/ots_inf_mlp_ps14_v1
   # -> outputs/ots_inf_mlp_ps14_v1/ots_inf_mlp_ps14_v1.xlsx
 
-One sheet per benchmark, plus an overview sheet and a run-info sheet:
+The run is leave-one-scene-out: each scene is one FOLD, scored by a decoder trained on the other
+scenes. One sheet per benchmark, plus an overview sheet and a run-info sheet:
 
-  Overall      one row per benchmark: OA, AA, precision, recall, F1 (each as "mean ± std"),
-               feature-reconstruction MSE, tile counts, pixels removed by cropping
-  <Scene>      one sheet PER benchmark (IndianPines, Houston13, Salinas, ...): its headline
-               numbers, per-class recall / precision / F1 (each "mean ± std" over the folds),
-               the confusion matrix, and one row per fold
-  run_info     model, weights, head, split, seed, patch size
+  Overall      one row per held-out scene: OA, AA, precision, recall, F1, feature-reconstruction
+               MSE, pixel counts, pixels removed by cropping -- and a last row "MEAN over N scenes"
+               with each metric as "mean ± std" ACROSS the held-out scenes (the LOSO headline)
+  <Scene>      one sheet PER held-out scene: its headline numbers, per-class (not-road / road)
+               recall / precision / F1, the confusion matrix, and its fold record
+  run_info     model, weights, head, evaluation scheme, seed, patch size
 
 A standard deviation sits in the SAME cell as its mean ("0.8123 ± 0.0123"), so those cells
-are text, not numbers. The std is across cross-validation folds; a single split has no
-spread, so its cells show the bare mean.
+are text, not numbers. A single scene is a single fold and has no spread, so its cells show the
+bare value; the std appears only in the MEAN row.
 
 If the XlsxWriter package is missing, the same tables are written to a single stacked CSV
 (first column = sheet name) instead, and a message says so.
@@ -35,18 +36,19 @@ PM = "±"                                    # plus-or-minus sign used between a
 
 NOTE_PIXELS = ("Pixels removed = border rows/columns cropped (split between top/bottom and "
                "left/right, centered) so each scene is a whole number of patch x patch tiles.")
-NOTE_TILES = ("A tile is one patch. train_tiles / test_tiles count ALL patches in the scene; "
-              "labeled_train / labeled_test count only patches with a class label (the ones "
-              "trained on and scored). Under cross-validation the tile counts are the mean per fold.")
-NOTE_METRICS = ("OA = overall accuracy (share of test tiles correct). Recall = of the tiles that ARE "
-                "a class, the share found; Precision = of the tiles the head CALLED a class, the "
+NOTE_TILES = ("train_px / test_px count LABELED pixels: the pixels of the other scenes the decoder was "
+              "trained on, and the held-out scene's own labeled pixels it is scored on.")
+NOTE_METRICS = ("OA = overall accuracy (share of test pixels correct). Recall = of the pixels that ARE "
+                "a class, the share found; Precision = of the pixels the decoder CALLED a class, the "
                 "share that really are; F1 = harmonic mean of the two. Precision / Recall / F1 here "
-                "are MACRO averages (every class counts equally, so rare classes matter as much as "
-                "common ones): macro recall is the same number as AA. Micro-averaged precision / "
-                "recall / F1 all equal OA for single-label tiles.")
-NOTE_STD = (f"'a {PM} b' = mean {PM} standard deviation across the cross-validation folds (population "
-            "std). A single split, or a class scored in only one fold, has no spread and shows the "
-            "bare mean.")
+                "are MACRO averages over the two classes (not-road, road), so the rare road class "
+                "counts as much as the common one: macro recall is the same number as AA. "
+                "Micro-averaged precision / recall / F1 all equal OA for single-label pixels.")
+NOTE_STD = (f"'a {PM} b' = mean {PM} standard deviation across the held-out scenes (population std; "
+            "MEAN row only). A single scene is one fold and has no spread, so it shows the bare value.")
+NOTE_LOSO = ("Leave-one-scene-out: each row is scored by a decoder trained on the OTHER scenes, never on "
+             "the row's own scene. Every scene has its own 3-channel PCA, so the pixel branch faces a "
+             "domain shift on the held-out scene.")
 
 
 # --------------------------------------------------------------------------- #
@@ -129,7 +131,7 @@ def prf_from_confusion(cm):
 def class_stats(s):
     """``{'precision'|'recall'|'f1': (means per class, stds per class)}`` for one scene.
 
-    Uses the per-fold means / stds that evaluate_folds stored. An older metrics.json that has
+    Uses the per-class means / stds that metrics.summarize_folds stored. An older metrics.json that has
     none falls back to the pooled confusion matrix (no std).
     """
     if "class_f1" in s:
@@ -165,12 +167,38 @@ def sheet_name(scene, taken):
 # --------------------------------------------------------------------------- #
 # Sheets: each is {"rows": [[cell, ...], ...], "bold": {row numbers}, "freeze": bool}
 # --------------------------------------------------------------------------- #
+def mean_std(vals):
+    """``(mean, population std)`` of the numbers in ``vals`` (``None`` / NaN skipped); std is None for < 2."""
+    v = [x for x in vals if x is not None and not (isinstance(x, float) and math.isnan(x))]
+    if not v:
+        return None, None
+    m = sum(v) / len(v)
+    return m, (math.sqrt(sum((x - m) ** 2 for x in v) / len(v)) if len(v) > 1 else None)
+
+
+def loso_mean_row(scored, head):
+    """The 'MEAN over N scenes' row of the Overall sheet: each metric as ``mean ± std`` across scenes."""
+    if len(scored) < 2:
+        return None
+    cols = {"OA": lambda s: s.get("overall_accuracy"), "AA": lambda s: s.get("average_accuracy"),
+            "Precision (macro)": lambda s: macro_stats(s)["precision"][0],
+            "Recall (macro)": lambda s: macro_stats(s)["recall"][0],
+            "F1 (macro)": lambda s: macro_stats(s)["f1"][0],
+            "feature-recon MSE (aligned)": lambda s: s.get("mse_aligned")}
+    row = [None] * len(head)
+    row[0] = f"MEAN over {len(scored)} scenes"
+    row[head.index("evaluation")] = "leave-one-scene-out"
+    for col, get_v in cols.items():
+        m, sd = mean_std([get_v(s) for _, s in scored])
+        row[head.index(col)] = clean(m, 6) if col.startswith("feature") else pm(m, sd)
+    return row
+
+
 def overall_sheet(scored, unscored):
-    head = ["scene", "head", "split (train:test)", "evaluation", "folds scored",
+    head = ["scene", "head", "road class", "evaluation", "folds scored",
             "OA", "AA", "Precision (macro)", "Recall (macro)", "F1 (macro)",
             "feature-recon MSE (aligned)",
-            "patches_total", "patches_labeled", "train_tiles", "test_tiles",
-            "labeled_train", "labeled_test",
+            "patches_total", "train scenes", "train_px", "test_px",
             "original_shape", "kept_shape", "px_removed", "pct_removed",
             "removed_top", "removed_bottom", "removed_left", "removed_right",
             "labeled_px_removed", "label_purity_mean"]
@@ -178,29 +206,31 @@ def overall_sheet(scored, unscored):
     for scene, s in scored:
         sp, t, pf = s.get("split") or {}, s.get("tiling") or {}, s.get("per_fold") or []
         m = macro_stats(s)
-        body.append([scene, s.get("classifier"),
-                     f"{sp.get('train'):g}:{sp.get('test'):g}" if sp else None,
-                     None if not sp else ("cross-validation" if sp.get("cv") else "single split"),
+        body.append([scene, s.get("classifier"), s.get("road_class"), s.get("evaluation"),
                      f"{s.get('n_folds_scored')}/{s.get('n_folds')}",
                      pm(s.get("overall_accuracy"), s.get("oa_std")),
                      pm(s.get("average_accuracy"), s.get("aa_std")),
                      pm(*m["precision"]), pm(*m["recall"]), pm(*m["f1"]),
                      s.get("mse_aligned"),
-                     s.get("patches_total"), s.get("patches_labeled"),
-                     mean_of(pf, "train_tiles"), mean_of(pf, "test_tiles"),
-                     mean_of(pf, "labeled_train"), mean_of(pf, "labeled_test"),
+                     s.get("patches_total"), len(sp.get("train_scenes") or []) or None,
+                     mean_of(pf, "train_px"), mean_of(pf, "test_px"),
                      shape_text(t.get("original_shape")), shape_text(t.get("kept_shape")),
                      t.get("removed_px"), t.get("removed_pct"),
                      t.get("removed_top"), t.get("removed_bottom"),
                      t.get("removed_left"), t.get("removed_right"),
-                     t.get("labeled_removed_px"), s.get("label_purity_mean")])
+                     t.get("labeled_removed_px")])
     for scene in unscored:
         body.append([scene, "(not scored: no labels)"] + [None] * (len(head) - 2))
     rows = [head] + [[clean(c) for c in r] for r in body]
-    notes = [[], ["Notes"], [NOTE_METRICS], [NOTE_STD], [NOTE_PIXELS], [NOTE_TILES],
-             ["Each scored benchmark has its own sheet (named after the scene) with per-class "
-              "recall / precision / F1, its confusion matrix and its per-fold scores."]]
+    mean_row = loso_mean_row(scored, head)
     bold = {0, len(rows) + 1}
+    if mean_row:
+        bold.add(len(rows))                                  # the MEAN row is the last one before the notes
+        rows.append(mean_row)
+        bold.add(len(rows) + 1)
+    notes = [[], ["Notes"], [NOTE_LOSO], [NOTE_METRICS], [NOTE_STD], [NOTE_PIXELS], [NOTE_TILES],
+             ["Each scored scene has its own sheet (named after the scene) with per-class "
+              "recall / precision / F1, its confusion matrix and its fold record."]]
     return {"rows": rows + notes, "bold": bold, "freeze": True}
 
 
@@ -208,7 +238,9 @@ def scene_sheet(scene, s):
     """One benchmark: headline metrics, per-class metrics, confusion matrix, per-fold scores."""
     rows, bold = [], set()
     n_folds, scored_folds = s.get("n_folds"), s.get("n_folds_scored")
-    how = "single split" if n_folds == 1 else f"{scored_folds}/{n_folds} folds scored, mean {PM} std"
+    how = (f"held out of the other scenes ({s.get('evaluation')})" if s.get("evaluation")
+           else ("single split" if n_folds == 1 else f"{scored_folds}/{n_folds} folds scored, mean {PM} std"))
+    unit = "pixels" if s.get("metric_unit") == "pixel" else "tiles"
 
     bold.add(len(rows))
     rows.append([f"{scene}  --  {s.get('classifier')} head, {how}"])
@@ -224,8 +256,7 @@ def scene_sheet(scene, s):
              ["Recall (macro)", pm(*m["recall"])],
              ["F1 (macro)", pm(*m["f1"])],
              ["Feature-recon MSE (aligned)", clean(s.get("mse_aligned"), 6)],
-             ["Test tiles scored", s.get("n_scored_tiles")],
-             ["Label purity (mean)", clean(s.get("label_purity_mean"))]]
+             [f"Test {unit} scored", s.get("n_scored_px") if unit == "pixels" else s.get("n_scored_tiles")]]
     rows.append([])
 
     # per-class table ------------------------------------------------------------------------
@@ -233,7 +264,7 @@ def scene_sheet(scene, s):
     ids, support = s.get("class_ids", []), s.get("class_support", [])
     pooled = s.get("class_accuracy", [])
     bold.add(len(rows))
-    rows.append(["class id", "test tiles (support)", "Recall", "Precision", "F1",
+    rows.append(["class id", f"test {unit} (support)", "Recall", "Precision", "F1",
                  "pooled recall (class accuracy)"])
     for i, cid in enumerate(ids):
         rows.append([cid, support[i] if i < len(support) else None,
@@ -241,14 +272,14 @@ def scene_sheet(scene, s):
                      pm(cs["precision"][0][i], cs["precision"][1][i]),
                      pm(cs["f1"][0][i], cs["f1"][1][i]),
                      clean(pooled[i]) if i < len(pooled) else None])
-    rows.append(["Recall / Precision / F1: mean " + PM + " std over the folds in which the class has "
-                 "test tiles. 'pooled recall' counts every test tile of all folds together."])
+    rows.append(["Recall / Precision / F1 of this scene's fold (class 0 = labeled not-road, "
+                 "the other id = this scene's road class). 'pooled recall' is the same number for one fold."])
     rows.append([])
 
     # confusion matrix -----------------------------------------------------------------------
     bold.add(len(rows))
     rows.append(["Confusion matrix  (rows = true class, columns = predicted class, "
-                 "test tiles pooled over folds)"])
+                 f"test {unit} of this fold)"])
     bold.add(len(rows))
     rows.append(["true \\ predicted"] + ids)
     for cid, line in zip(ids, s.get("confusion_matrix", [])):
@@ -257,27 +288,27 @@ def scene_sheet(scene, s):
 
     # per-fold ---------------------------------------------------------------------------------
     bold.add(len(rows))
-    rows.append(["fold", "train_tiles", "test_tiles", "labeled_train", "labeled_test",
+    rows.append(["fold", "held out", "train_px", "test_px", "road px (train)", "road px (test)",
                  "OA", "AA", "Precision (macro)", "Recall (macro)", "F1 (macro)",
                  "classes missing from train", "classes missing from test", "skipped because"])
     for r in s.get("per_fold") or []:
         rows.append([clean(c) for c in (
-            r.get("fold"), r.get("train_tiles"), r.get("test_tiles"), r.get("labeled_train"),
-            r.get("labeled_test"), r.get("oa"), r.get("aa"), r.get("precision"), r.get("recall"),
-            r.get("f1"), r.get("missing_in_train") or None, r.get("missing_in_test") or None,
-            r.get("skipped"))])
+            r.get("fold"), r.get("held_out"), r.get("train_px"), r.get("test_px"),
+            r.get("road_px_train"), r.get("road_px_test"), r.get("oa"), r.get("aa"),
+            r.get("precision"), r.get("recall"), r.get("f1"),
+            r.get("missing_in_train") or None, r.get("missing_in_test") or None, r.get("skipped"))])
     return {"rows": rows, "bold": bold, "freeze": False}
 
 
 def run_info_sheet(scored, trial_name):
-    head = ["scene", "trial", "model", "weights", "head", "train", "test", "cv (1 = yes)", "seed",
+    head = ["scene", "trial", "model", "weights", "head", "evaluation", "train scenes", "seed",
             "patch_size", "generated"]
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     body = []
     for scene, s in scored:
         sp = s.get("split") or {}
         body.append([scene, trial_name, s.get("model"), s.get("weights"), s.get("classifier"),
-                     sp.get("train"), sp.get("test"), sp.get("cv"), sp.get("seed"),
+                     s.get("evaluation"), len(sp.get("train_scenes") or []) or None, sp.get("seed"),
                      s.get("patch_size"), stamp])
     return {"rows": [head] + [[clean(c) for c in r] for r in body], "bold": {0}, "freeze": True}
 
@@ -350,7 +381,8 @@ def main():
     cols = ["scene", "OA", "AA", "Precision (macro)", "Recall (macro)", "F1 (macro)"]
     rows = sheets["Overall"]["rows"]
     idx = [rows[0].index(c) for c in cols]
-    table = [[str(r[i]) if r[i] is not None else "-" for i in idx] for r in rows[1:len(scored) + 1]]
+    n_rows = len(scored) + (1 if len(scored) > 1 else 0)                    # the scenes + the MEAN row
+    table = [[str(r[i]) if r[i] is not None else "-" for i in idx] for r in rows[1:1 + n_rows]]
     widths = [max(len(c), *(len(r[j]) for r in table)) for j, c in enumerate(cols)]
     print("  ".join(c.ljust(w) for c, w in zip(cols, widths)))
     for r in table:

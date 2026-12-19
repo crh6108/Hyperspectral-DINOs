@@ -11,7 +11,7 @@ Loading reuses the vendored-submodule pattern from ``scripts/train_one_image.py`
 *architecture* — only the official weights are downloaded.
 
 The backbone is always FROZEN here: it only turns pixels into embeddings. Whatever is
-learned from labels (the mlp / logreg / kmeans heads) lives in :mod:`eodino.metrics`.
+learned from labels (the road decoder) lives in :mod:`eodino.road_decoder`.
 """
 from __future__ import annotations
 

@@ -1,6 +1,7 @@
 """
-Turn the raw HS benchmark cubes in s3://.../crh6108/HS-SingleScene/ into the
-3-channel PCA images + matching GT rasters that scripts/infer.py consumes.
+Turn the 13 road-detection benchmark cubes (configs/HS-SingleScene-RoadDet.txt, fetched by
+scripts/fetch_road_scenes.py from s3://.../crh6108/HS-Benchmarks/<Scene>/) into the 3-channel PCA
+images + matching GT rasters that scripts/infer.py consumes.
 
 Per scene:  cube (H,W,B) -> PCA to 3 comps -> per-channel 2-98 pct stretch to
 uint8 [1,255] (0 is reserved for background, i.e. all-zero spectra) -> trim the border
@@ -10,15 +11,14 @@ so height and width are multiples of --patch-size. Writes
   <out>/<Scene>/labels/<Scene>.npy     GT raster, cropped the same way (0 = unlabeled) -- omitted if no GT
   <out>/<Scene>/tiling.json            what was cropped (original/kept size, pixels removed per side)
 
-Why one image per scene (the old script cut each scene into 1-6 big pieces): in this
-project a "tile" is one PATCH, the patch-size x patch-size square DINOv2 turns into one
-embedding. infer.py gives the whole cropped scene to DINOv2 once and splits those PATCHES
-into train / test, so no cutting into smaller files is needed here. The only thing done
-to the scene is the centered crop, which is why the pixels it removes are reported.
+Why one image per scene: in this project a "tile" is one PATCH, the patch-size x patch-size
+square DINOv2 turns into one embedding. infer.py gives each whole cropped scene to DINOv2 once, and
+the road decoder is evaluated leave-one-scene-out, so no cutting into smaller files is needed. The
+only thing done to the scene is the centered crop, which is why the pixels it removes are reported.
 
-Label files share the image stem, which is what ``infer.py --labels <dir>`` matches on.
+Label files share the image stem (<Scene>.npy next to <Scene>.png), which is how infer.py pairs them.
 
-  python scripts/prepare_hs_benchmarks.py --raw data/hs_raw --out data/hs_bench --patch-size 14
+  python scripts/prepare_hs_benchmarks.py --raw data/hs_raw_road --out data/hs_bench_road --patch-size 14
 """
 import argparse
 import json
@@ -31,19 +31,7 @@ from PIL import Image
 # Make `import eodino` work when this file is run directly (the package lives in ../src).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from eodino import tiling  # noqa: E402
-
-# scene -> (cube file, gt file or None)
-SCENES = {
-    "Botswana":    ("Botswana.mat", "Botswana_gt.mat"),
-    "Houston13":   ("Houston13.mat", "Houston13_7gt.mat"),
-    "Houston18":   ("Houston18.mat", "Houston18_7gt.mat"),
-    "IndianPines": ("Indian_pines_corrected.mat", "Indian_pines_gt.mat"),
-    "KSC":         ("KSC.mat", None),              # no GT in the bucket
-    "PaviaU":      ("PaviaU.mat", "PaviaU_gt.mat"),
-    "Salinas":     ("Salinas_corrected.mat", "Salinas_gt.mat"),
-}
-
+from eodino import roads, tiling  # noqa: E402
 
 def read_mat(path: Path) -> dict[str, np.ndarray]:
     """All arrays in a .mat (v5 or v7.3/HDF5) in MATLAB axis order."""
@@ -126,42 +114,35 @@ def prepare_scene(img: np.ndarray, gt: np.ndarray | None, patch: int, root: Path
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--raw", default="data/hs_raw", help="folder with the raw .mat cubes and GT files")
-    p.add_argument("--out", default="data/hs_bench", help="folder to write the prepared scenes into")
+    p.add_argument("--raw", default="data/hs_raw_road",
+                   help="folder holding <Scene>/<cube>.mat + <gt>.mat, as scripts/fetch_road_scenes.py writes them")
+    p.add_argument("--out", default="data/hs_bench_road", help="folder to write the prepared scenes into")
     p.add_argument("--patch-size", type=int, default=14,
                    help="DINOv2 patch size; every scene is cropped to a multiple of it")
-    p.add_argument("--road-subset", default=None, metavar="TXT",
-                   help="prepare the road-detection scenes listed in this file instead of SCENES "
-                        "(--raw then holds <Scene>/<cube>.mat + <gt>.mat, as scripts/fetch_road_scenes.py "
-                        "writes them)")
+    p.add_argument("--road-subset", default=str(roads.SUBSET_FILE), metavar="TXT",
+                   help="the 'Scene (road class id)' list of scenes to prepare (default: "
+                        "configs/HS-SingleScene-RoadDet.txt, the 13 road benchmarks)")
     args = p.parse_args()
 
-    scenes = SCENES
-    if args.road_subset:
-        from eodino import roads
-        scenes = {}
-        for scene in roads.load_subset(args.road_subset):
-            mats = sorted((Path(args.raw) / scene).glob("*.mat"))
-            gts = [m for m in mats if "gt" in m.name.lower()]
-            cubes = [m for m in mats if m not in gts]
-            if len(gts) != 1 or len(cubes) != 1:
-                raise SystemExit(f"{scene}: expected one cube and one GT .mat in {Path(args.raw) / scene}, "
-                                 f"found {[m.name for m in mats]}")
-            scenes[scene] = (f"{scene}/{cubes[0].name}", f"{scene}/{gts[0].name}")
+    scenes = {}
+    for scene in roads.load_subset(args.road_subset):
+        mats = sorted((Path(args.raw) / scene).glob("*.mat"))
+        gts = [m for m in mats if "gt" in m.name.lower()]
+        cubes = [m for m in mats if m not in gts]
+        if len(gts) != 1 or len(cubes) != 1:
+            raise SystemExit(f"{scene}: expected one cube and one GT .mat in {Path(args.raw) / scene}, "
+                             f"found {[m.name for m in mats]}")
+        scenes[scene] = (f"{scene}/{cubes[0].name}", f"{scene}/{gts[0].name}")
 
     rows = []
     for scene, (cube_f, gt_f) in scenes.items():
         cube = pick(read_mat(Path(args.raw) / cube_f), 3, cube_f, prefer=("data",))
-        gt = None
-        if gt_f: # If it has a ground truth
-            # using the base file path, append a /data to it. read_mat(path, 2, gt_file)
-            gt = np.rint(pick(read_mat(Path(args.raw) / gt_f), 2, gt_f, prefer=("gt",))).astype(np.int64)
-            cube = orient_cube(cube, gt.shape)              # band-first cubes -> (H, W, B)
+        gt = np.rint(pick(read_mat(Path(args.raw) / gt_f), 2, gt_f, prefer=("gt",))).astype(np.int64)
+        cube = orient_cube(cube, gt.shape)                  # band-first cubes -> (H, W, B)
         img = cube_to_pca_rgb(cube)
-        if gt is not None:
-            assert gt.shape == img.shape[:2], f"{scene}: GT {gt.shape} != cube {img.shape[:2]}"
+        assert gt.shape == img.shape[:2], f"{scene}: GT {gt.shape} != cube {img.shape[:2]}"
         info = prepare_scene(img, gt, args.patch_size, Path(args.out) / scene, scene)
-        rows.append((scene, info, "no GT" if gt is None else f"{len(np.unique(gt[gt > 0]))} classes"))
+        rows.append((scene, info, f"{len(np.unique(gt[gt > 0]))} classes"))
 
     # Summary table: how much of each scene the crop threw away.
     print(f"{'scene':12s} {'original':>11s} {'kept':>11s} {'grid':>9s} {'tiles':>6s} "

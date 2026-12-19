@@ -1,5 +1,16 @@
 # Eodino — A Beginner's Lesson Plan
 
+> **⚠️ Partly out of date (2026-12-05).** Evaluation changed from "split each scene's patches into
+> train / test, with an `mlp` / `logreg` / `kmeans` head and k-fold CV" to **leave-one-scene-out
+> with the road decoder only**, over the 13 road benchmarks. The retired code is in
+> [`Old/`](Old/). Lessons **0, 1, 2, 3, 4, 5, 6, 9 and 10c** still apply. These still describe the
+> RETIRED design and have not been rewritten: **Lesson 4b Steps 2-3** (per-patch labels, split, CV
+> folds), **Lesson 7** (the `--labels` / `--head` / `--split` options and the scoring step), **Lesson 8**
+> (the three heads and `evaluate_folds`), **10a-10b** (the old 7-scene list; the workbook is now one
+> row per held-out scene plus a MEAN row) and **10d-10e** (`run_benchmark.sh` options, tests). For the
+> current design read [README.md](README.md), [src/eodino/README.md](src/eodino/README.md) and the
+> docstrings of `road_decoder.py` and `scripts/infer.py`.
+
 > **Who this is for:** you, reading your own project with fresh eyes, treating
 > yourself as a beginner. We ignore `import` lines (they just pull in tools) and
 > focus on **what each file does, how it's run, and how the files talk to each

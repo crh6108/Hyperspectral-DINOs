@@ -1,5 +1,5 @@
 """
-road_decoder -- the pixel-level road head used by ``scripts/infer.py --head road``.
+road_decoder -- the pixel-level road head (``--head road``), trained and scored LEAVE-ONE-SCENE-OUT.
 
 The frozen DINOv2 backbone gives ONE embedding per patch ("tile"). Road detection needs a
 decision per PIXEL, so this module trains a small upsampling segmentation decoder on top of
@@ -17,17 +17,23 @@ those tile embeddings, and fuses the pixel's own spectral values back in on the 
         ▼
     MLP(2): 1x1 conv -> 2 hidden units -> LeakyReLU -> 1x1 conv -> 1 road logit  (per pixel)
 
-"Spectral" here means the pixel values of the image given to ``--data``: the 3-channel PCA of
-the hyperspectral cube (the same pixels DINOv2 sees). Nothing else of the cube reaches infer.py.
+"Spectral" here means the pixel values of the image given to the scene: the 3-channel PCA of
+the hyperspectral cube (the same pixels DINOv2 sees). Nothing else of the cube reaches this code.
 
-Training and scoring keep the project's protocol: the patches are split into train / test (or
-CV folds) exactly as for the other heads (:func:`eodino.tiling.make_folds`). The decoder is fitted
-on the labeled PIXELS of the train patches only and scored on the labeled pixels of the test
-patches, as a binary problem (road vs. labeled not-road). Unlabeled pixels (GT 0) are ignored.
-The backbone is never changed; only this decoder is trained, from scratch, once per fold.
+Protocol -- LEAVE ONE SCENE OUT (:func:`loso_folds`). The road benchmarks are the folds: for each
+scene in turn a fresh decoder is fitted on the labeled PIXELS of all the OTHER scenes and scored on
+every labeled pixel of the held-out scene, as a binary problem (road vs. labeled not-road; each scene
+names its own road class). Unlabeled pixels (GT 0) are ignored. Tokens and pixels are standardized
+with statistics pooled over the TRAIN scenes only (like a scaler fitted on the train side). The
+backbone is never changed; only this decoder is trained, from scratch, once per fold.
 
-Inference is fully convolutional with fixed (eval-mode) BatchNorm statistics, so a scene can be
-decoded in bands of patch rows with a small halo and give the same answer as one big pass.
+Caveat the protocol cannot remove: every scene has its OWN 3-channel PCA, so channel k of one scene
+is not the same spectral direction as channel k of another (and signs are arbitrary). The pixel
+branch therefore carries scene-specific information, and a held-out scene is a real domain shift.
+
+Training and prediction both work on WHOLE scenes: one optimizer step is one pass over one entire
+training scene (every labeled pixel of it counts, once), and an epoch visits every training scene once,
+in a shuffled order. There is no cropping, so no region is seen twice per epoch and no pixel is left out.
 """
 from __future__ import annotations
 
@@ -39,11 +45,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import metrics
-
-# The decoder's convolutions and bilinear upsamples reach at most ~2.1 patches from a pixel
-# (14 px token interpolation + 7 + 7 + 1 for patch 14); 3 patches of halo is always enough.
-HALO = 3
-
 
 # --------------------------------------------------------------------------- #
 # Model
@@ -106,184 +107,253 @@ class RoadDecoder(nn.Module):
 
 
 # --------------------------------------------------------------------------- #
+# Scenes, held on the device
+# --------------------------------------------------------------------------- #
+@dataclass
+class SceneData:
+    """One prepared scene, as the decoder needs it (all arrays already cropped to whole patches)."""
+    name: str
+    road_class: int            # this scene's GT class id for roads (the subset file says which)
+    tokens: np.ndarray         # (gh*gw, C) float32 DINO patch embeddings, row-major
+    image: np.ndarray          # (H, W, 3) uint8: the cropped picture the backbone saw
+    gt: np.ndarray             # (H, W) int: cropped labels, 0 = unlabeled
+    grid: tuple[int, int]      # (gh, gw) patch grid
+    patch: int
+
+    def __post_init__(self):
+        gh, gw = self.grid
+        h, w = gh * self.patch, gw * self.patch
+        if self.tokens.shape[0] != gh * gw or self.image.shape[:2] != (h, w) or self.gt.shape != (h, w):
+            raise ValueError(f"{self.name}: tokens {self.tokens.shape} / image {self.image.shape} / "
+                             f"labels {self.gt.shape} do not fit a {gh}x{gw} grid of {self.patch}px patches")
+        if self.road_class <= 0:
+            raise ValueError(f"{self.name}: the road class id must be a positive GT class, got {self.road_class}")
+
+
+def _moments(a: np.ndarray) -> tuple[int, np.ndarray, np.ndarray]:
+    """``(rows, per-column sum, per-column sum of squares)`` in float64, summed in row chunks.
+
+    Sufficient statistics: they let a fold's pooled mean / std over the train scenes be built by
+    adding the scenes' numbers, instead of re-reading every train pixel for each of the folds.
+    """
+    a = a.reshape(len(a), -1)
+    s, q = np.zeros(a.shape[1]), np.zeros(a.shape[1])
+    for i in range(0, len(a), 8192):
+        c = a[i:i + 8192].astype(np.float64)
+        s += c.sum(axis=0)
+        q += (c * c).sum(axis=0)
+    return len(a), s, q
+
+
+class DeviceScene:
+    """A :class:`SceneData` as tensors on ``device``, plus what training needs to know about it.
+
+    Tokens and image are stored RAW (image in [0, 1]); each fold standardizes the scenes it uses
+    with its own :class:`Norm`, so one copy of every scene serves all the folds.
+    """
+
+    def __init__(self, sd: SceneData, device: torch.device):
+        gh, gw = sd.grid
+        p = sd.patch
+        self.name, self.road_class, self.patch, self.grid = sd.name, sd.road_class, p, sd.grid
+        tok = np.ascontiguousarray(sd.tokens.astype(np.float32, copy=False).reshape(gh, gw, -1).transpose(2, 0, 1))
+        img = np.ascontiguousarray((sd.image.astype(np.float32) / 255.0).transpose(2, 0, 1))
+        self.tok = torch.from_numpy(tok).to(device)                         # (C, gh, gw)
+        self.img = torch.from_numpy(img).to(device)                         # (3, H, W) in [0, 1]
+        lab, road = sd.gt > 0, sd.gt == sd.road_class                       # road is a subset of lab
+        self.lab = torch.from_numpy(lab).to(device)                         # (H, W) bool: labeled pixels
+        self.road = torch.from_numpy(road).to(device)                       # (H, W) bool: labeled road pixels
+        self.n_lab, self.n_road = int(lab.sum()), int(road.sum())
+        self.tok_moments = _moments(sd.tokens)
+        self.img_moments = _moments(img.reshape(3, -1).T)
+
+
+@dataclass
+class Norm:
+    """Standardization fitted on the TRAIN scenes only: per-channel mean / std of tokens and pixels."""
+    t_mu: torch.Tensor
+    t_sd: torch.Tensor
+    i_mu: torch.Tensor
+    i_sd: torch.Tensor
+
+    @classmethod
+    def from_scenes(cls, scenes: list[DeviceScene], device: torch.device) -> "Norm":
+        def pooled(which: str):
+            ms = [getattr(s, which) for s in scenes]
+            n, s, q = sum(m[0] for m in ms), sum(m[1] for m in ms), sum(m[2] for m in ms)
+            mu = s / n
+            sd = np.sqrt(np.maximum(q / n - mu * mu, 0.0)) + 1e-6
+            as_t = lambda v: torch.from_numpy(v.astype(np.float32)).to(device).view(-1, 1, 1)  # noqa: E731
+            return as_t(mu), as_t(sd)
+        (t_mu, t_sd), (i_mu, i_sd) = pooled("tok_moments"), pooled("img_moments")
+        return cls(t_mu, t_sd, i_mu, i_sd)
+
+    def tokens(self, x: torch.Tensor) -> torch.Tensor:           # (..., C, h, w)
+        return (x - self.t_mu) / self.t_sd
+
+    def image(self, x: torch.Tensor) -> torch.Tensor:            # (..., 3, H, W)
+        return (x - self.i_mu) / self.i_sd
+
+
+# --------------------------------------------------------------------------- #
 # Training / prediction
 # --------------------------------------------------------------------------- #
 @dataclass
 class DecoderConfig:
     width: int = 64            # channels after the first 1x1 reduction of the DINO tokens
     spec_width: int = 16       # channels of every spectral branch
-    steps: int = 300           # optimizer steps per fold
-    batch: int = 8             # windows per step
-    window: int = 8            # window side, in patches (clipped to the scene)
+    epochs: int = 25           # passes over the train scenes; every pass is one optimizer step per scene
     lr: float = 2e-3
     weight_decay: float = 1e-4
     max_pos_weight: float = 10.0   # roads are rare: weight road pixels by (not-road / road), capped here
     seed: int = 0
 
 
-def fit_decoder(model: RoadDecoder, tok: torch.Tensor, img: torch.Tensor, target: torch.Tensor,
-                train_px: torch.Tensor, cells: np.ndarray, cfg: DecoderConfig,
-                rng: np.random.Generator) -> RoadDecoder:
-    """Train on random windows of the scene; the loss counts only ``train_px`` pixels.
+def fit_decoder(model: RoadDecoder, train: list[DeviceScene], norm: Norm, cfg: DecoderConfig,
+                rng: np.random.Generator, history: list[float] | None = None) -> RoadDecoder:
+    """Train on WHOLE scenes: one optimizer step = one forward/backward pass over one entire train scene.
 
-    ``tok`` (C, gh, gw), ``img`` (S, H, W), ``target`` / ``train_px`` (H, W) on the model's device.
-    ``cells`` is ``(K, 2)``: the (row, col) of every patch that holds a train pixel; each window is
-    placed so that it contains a randomly chosen one of them.
+    An epoch visits every train scene exactly once, in a freshly shuffled order, so every labeled pixel
+    of every train scene counts once per epoch (nothing is cropped, so nothing is seen twice or skipped).
+    Only LABELED pixels enter the loss, which is the weighted BCE averaged over the scene's labeled
+    pixels. A big scene therefore moves the weights through the same single step as a small one, but
+    its loss averages over more pixels.
+
+    ``history`` (optional list) is extended with the training loss of every optimizer step, in order
+    (``cfg.epochs * len(train)`` values): the curve that :func:`eodino.metrics.save_loss_plot` draws.
     """
-    gh, gw = tok.shape[-2:]
-    p = model.patch
-    wr, wc = min(cfg.window, gh), min(cfg.window, gw)
-    mask_f = train_px.float()
-    n_pos = float((target * mask_f).sum())
-    n_neg = float(mask_f.sum()) - n_pos
-    pos_weight = torch.tensor(min(max(n_neg / max(n_pos, 1.0), 1.0), cfg.max_pos_weight), device=tok.device)
+    if not train:
+        raise ValueError("fit_decoder needs at least one train scene")
+    dev = train[0].tok.device
+    n_lab, n_pos = sum(s.n_lab for s in train), sum(s.n_road for s in train)
+    pos_weight = torch.tensor(min(max((n_lab - n_pos) / max(n_pos, 1), 1.0), cfg.max_pos_weight), device=dev)
+    total = max(cfg.epochs * len(train), 1)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(cfg.steps, 1))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total)
     model.train()
-    for _ in range(cfg.steps):
-        xs, ims, ts, ms = [], [], [], []
-        for _ in range(cfg.batch):
-            r, c = cells[rng.integers(len(cells))]
-            r0 = int(np.clip(r - rng.integers(wr), 0, gh - wr))      # window that contains patch (r, c)
-            c0 = int(np.clip(c - rng.integers(wc), 0, gw - wc))
-            ys, xs_ = slice(r0 * p, (r0 + wr) * p), slice(c0 * p, (c0 + wc) * p)
-            xs.append(tok[:, r0:r0 + wr, c0:c0 + wc])
-            ims.append(img[:, ys, xs_])
-            ts.append(target[ys, xs_])
-            ms.append(mask_f[ys, xs_])
-        m = torch.stack(ms)
-        logits = model(torch.stack(xs), torch.stack(ims)).squeeze(1)
-        loss = F.binary_cross_entropy_with_logits(logits, torch.stack(ts), pos_weight=pos_weight,
-                                                  reduction="none")
-        loss = (loss * m).sum() / m.sum().clamp(min=1.0)
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        opt.step()
-        sched.step()
+    losses = []                                                      # one detached scalar per step (no GPU sync)
+    for _ in range(cfg.epochs):
+        for i in rng.permutation(len(train)):
+            s = train[int(i)]
+            logits = model(norm.tokens(s.tok)[None], norm.image(s.img)[None])[0, 0]      # (H, W) for the whole scene
+            loss = F.binary_cross_entropy_with_logits(logits, s.road.float(), pos_weight=pos_weight,
+                                                      reduction="none")
+            m = s.lab.float()
+            loss = (loss * m).sum() / m.sum().clamp(min=1.0)
+            losses.append(loss.detach())
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            sched.step()
+    if history is not None and losses:
+        history.extend(round(v, 5) for v in torch.stack(losses).float().cpu().tolist())
     return model.eval()
 
 
 @torch.no_grad()
-def predict_scene(model: RoadDecoder, tok: torch.Tensor, img: torch.Tensor, band: int = 16,
-                  halo: int = HALO) -> np.ndarray:
-    """Road probability for every pixel of the scene, ``(H, W)`` float32.
-
-    The scene is decoded ``band`` patch rows at a time, with ``halo`` extra patch rows on each side
-    that are thrown away, so a 7,000-patch scene never needs all its full-resolution maps in
-    memory at once. With eval-mode BatchNorm this equals one pass over the whole scene.
-    """
+def predict_scene(model: RoadDecoder, tok: torch.Tensor, img: torch.Tensor) -> np.ndarray:
+    """Road probability for every pixel of the scene, ``(H, W)`` float32, from one pass over the whole scene."""
     model.eval()
-    gh = tok.shape[1]
-    p = model.patch
-    out = []
-    for r0 in range(0, gh, band):
-        r1 = min(r0 + band, gh)
-        a, b = max(r0 - halo, 0), min(r1 + halo, gh)
-        logits = model(tok[None, :, a:b], img[None, :, a * p:b * p])[0, 0]
-        out.append(torch.sigmoid(logits[(r0 - a) * p:(r1 - a) * p]).float().cpu().numpy())
-    return np.concatenate(out, axis=0)
+    return torch.sigmoid(model(tok[None], img[None])[0, 0]).float().cpu().numpy()
 
 
 # --------------------------------------------------------------------------- #
-# Fold evaluation
+# Leave-one-scene-out
 # --------------------------------------------------------------------------- #
-def evaluate_road(tokens: np.ndarray, image: np.ndarray, gt: np.ndarray, grid: tuple[int, int],
-                  patch: int, road_class: int, folds: list[tuple[np.ndarray, np.ndarray]],
-                  cfg: DecoderConfig | None = None, device: torch.device | None = None,
-                  ) -> tuple[dict, np.ndarray, np.ndarray]:
-    """Fit a fresh decoder per fold on the train patches' pixels; score it on the test patches' pixels.
+def loso_folds(scenes: list[SceneData], cfg: DecoderConfig | None = None,
+               device: torch.device | None = None):
+    """Leave-one-scene-out: yield one result per scene, in order, as soon as its fold is finished.
 
-    ``tokens`` ``(gh*gw, C)`` DINO embeddings, ``image`` ``(H, W, 3)`` uint8 (the cropped image the
-    backbone saw), ``gt`` ``(H, W)`` cropped label raster (0 = unlabeled), ``folds`` as from
-    :func:`eodino.tiling.make_folds` (indices over the ``gh*gw`` patches).
+    Fold ``n`` holds out ``scenes[n - 1]``: a fresh decoder is fitted on the labeled pixels of every
+    other scene, then asked for a road / not-road call on every pixel of the held-out scene, which is
+    scored on that scene's labeled pixels. Yielding fold by fold lets the caller write each scene's
+    files as it completes, so a long run that dies at fold 9 keeps the first 8.
 
-    Returns ``(summary, pred_px, scored_px)``:
-      * ``summary``  : the same JSON layout as :func:`eodino.metrics.evaluate_folds`, but the
-        confusion matrix / support / precision / recall / F1 count PIXELS, and the two classes are
-        ``0`` = labeled not-road and the road class id. ``metric_unit`` = ``"pixel"``.
-      * ``pred_px``  : ``(H, W)`` int8, ``1`` road / ``0`` not road for every pixel of a test patch,
-        ``-1`` for pixels that were never in a test patch (all of them are set under CV).
-      * ``scored_px``: ``(H, W)`` bool, the labeled pixels of test patches (what the metrics count).
+    Each yielded dict holds:
+      * ``scene``     : the held-out scene's name;
+      * ``rec``       : the fold record (scene, train scenes, pixel counts, OA / AA / macro P, R, F1,
+                        ``loss_curve``, ``skipped``) -- the layout of ``metrics.summarize_folds``;
+      * ``cm``        : the 2 x 2 confusion matrix over the held-out labeled pixels (row = truth,
+                        column = prediction; 0 = not road, 1 = road), or ``None`` if the fold was skipped;
+      * ``prf``       : per-class ``(precision, recall, f1)`` arrays for ``cm``, or ``None``;
+      * ``pred_px``   : ``(H, W)`` int8, ``1`` road / ``0`` not road for EVERY pixel of the scene (None if skipped);
+      * ``scored_px`` : ``(H, W)`` bool, the labeled pixels the metrics count;
+      * ``n_params``  : the decoder's parameter count.
+    A fold is skipped (not an error) when the train side lacks road or not-road pixels, or the held-out
+    scene has no labeled pixel.
     """
     cfg = cfg or DecoderConfig()
-    gh, gw = grid
-    h, w = gh * patch, gw * patch
-    if tokens.shape[0] != gh * gw or image.shape[:2] != (h, w) or gt.shape != (h, w):
-        raise ValueError(f"tokens {tokens.shape} / image {image.shape} / labels {gt.shape} do not fit a "
-                         f"{gh}x{gw} grid of {patch}px patches")
+    if len(scenes) < 2:
+        raise ValueError(f"leave-one-scene-out needs at least 2 scenes, got {len(scenes)}")
+    names = [s.name for s in scenes]
+    if len(set(names)) != len(names):
+        raise ValueError(f"scene names must be unique, got {names}")
+    if len({s.patch for s in scenes}) != 1 or len({s.tokens.shape[1] for s in scenes}) != 1:
+        raise ValueError("every scene must use the same patch size and embedding width")
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    in_dim, patch = scenes[0].tokens.shape[1], scenes[0].patch
+    dev = [DeviceScene(s, device) for s in scenes]
 
-    labeled = gt > 0
-    target_np = (gt == road_class)
-    pid = np.repeat(np.repeat(np.arange(gh * gw).reshape(gh, gw), patch, axis=0), patch, axis=1)
-    cell_labeled = labeled.reshape(gh, patch, gw, patch).any(axis=(1, 3)).reshape(-1)   # patch has a label
-    class_ids = [0, int(road_class)]
-    target = torch.from_numpy(target_np.astype(np.float32)).to(device)
-    img_f = image.astype(np.float32) / 255.0                                           # (H, W, 3) in [0, 1]
-
-    confusion = np.zeros((2, 2), dtype=np.int64)
-    pred_px = np.full((h, w), -1, dtype=np.int8)
-    scored_px = np.zeros((h, w), dtype=bool)
-    tested = np.zeros(gh * gw, dtype=bool)
-    per_fold, oas, aas, fold_prf = [], [], [], []
-    n_params = 0
-    for n, (tr_all, te_all) in enumerate(folds, start=1):
-        in_tr, in_te = np.zeros(gh * gw, bool), np.zeros(gh * gw, bool)
-        in_tr[tr_all], in_te[te_all] = True, True
-        tr_px, te_px = in_tr[pid] & labeled, in_te[pid] & labeled          # labeled pixels on each side
+    for n, held in enumerate(dev, start=1):
+        train = [d for d in dev if d is not held and d.n_lab > 0]
+        tr_lab, tr_road = sum(d.n_lab for d in train), sum(d.n_road for d in train)
+        rid = held.road_class
         rec = {
-            "fold": n, "train_tiles": int(len(tr_all)), "test_tiles": int(len(te_all)),
-            "labeled_train": int(cell_labeled[tr_all].sum()), "labeled_test": int(cell_labeled[te_all].sum()),
-            "train_px": int(tr_px.sum()), "test_px": int(te_px.sum()),
-            "missing_in_train": [c for c, v in zip(class_ids, (0, 1)) if not (target_np[tr_px] == v).any()],
-            "missing_in_test": [c for c, v in zip(class_ids, (0, 1)) if not (target_np[te_px] == v).any()],
-            "oa": None, "aa": None, "precision": None, "recall": None, "f1": None, "skipped": None,
+            "fold": n, "held_out": held.name, "road_class": rid,
+            "train_scenes": [d.name for d in train],
+            "train_px": tr_lab, "test_px": held.n_lab,
+            "road_px_train": tr_road, "road_px_test": held.n_road,
+            "missing_in_train": [c for c, k in ((0, tr_lab - tr_road), (rid, tr_road)) if k == 0],
+            "missing_in_test": [c for c, k in ((0, held.n_lab - held.n_road), (rid, held.n_road)) if k == 0],
+            "oa": None, "aa": None, "precision": None, "recall": None, "f1": None,
+            "skipped": None,
+            "loss_curve": None,                                          # training loss per step (None if skipped)
         }
-        if np.unique(target_np[tr_px]).size < 2:
+        if tr_road == 0 or tr_lab - tr_road == 0:
             rec["skipped"] = "fewer than 2 classes (road / not road) among labeled train pixels"
-        elif not te_px.any():
+        elif held.n_lab == 0:
             rec["skipped"] = "no labeled test pixels"
         if rec["skipped"]:
-            per_fold.append(rec)
+            yield {"scene": held.name, "rec": rec, "cm": None, "prf": None, "pred_px": None,
+                   "scored_px": None, "n_params": 0}
             continue
 
-        # Standardize with TRAIN statistics only (like the other heads' StandardScaler).
-        t_mu, t_sd = tokens[tr_all].mean(axis=0), tokens[tr_all].std(axis=0) + 1e-6
-        tok = torch.from_numpy(((tokens - t_mu) / t_sd).astype(np.float32)).to(device)
-        tok = tok.reshape(gh, gw, -1).permute(2, 0, 1).contiguous()                    # (C, gh, gw)
-        px = img_f[in_tr[pid]]                                                          # train-patch pixels
-        i_mu, i_sd = px.mean(axis=0), px.std(axis=0) + 1e-6
-        img = torch.from_numpy(((img_f - i_mu) / i_sd).astype(np.float32)).to(device).permute(2, 0, 1).contiguous()
-
+        norm = Norm.from_scenes(train, device)                           # TRAIN-scene statistics only
         torch.manual_seed(cfg.seed + n)
-        model = RoadDecoder(tokens.shape[1], patch, spectral_ch=3, width=cfg.width,
-                            spec_width=cfg.spec_width).to(device)
+        model = RoadDecoder(in_dim, patch, spectral_ch=3, width=cfg.width, spec_width=cfg.spec_width).to(device)
         n_params = sum(q.numel() for q in model.parameters())
-        cells = np.argwhere(tr_px.reshape(gh, patch, gw, patch).any(axis=(1, 3)))      # patches with train pixels
-        fit_decoder(model, tok, img, target, torch.from_numpy(tr_px).to(device), cells, cfg,
-                    np.random.default_rng([cfg.seed, n]))
-        road = predict_scene(model, tok, img) >= 0.5                                   # (H, W) bool
+        rec["loss_curve"] = []                                           # fit_decoder fills it in
+        fit_decoder(model, train, norm, cfg, np.random.default_rng([cfg.seed, n]), history=rec["loss_curve"])
+        road = predict_scene(model, norm.tokens(held.tok), norm.image(held.img)) >= 0.5      # (H, W) bool
 
-        # 2 x 2 confusion over the labeled test pixels: row = truth, column = prediction.
-        cm = np.bincount(target_np[te_px].astype(np.int64) * 2 + road[te_px], minlength=4).reshape(2, 2)
-        confusion += cm
-        in_te_px = in_te[pid]
-        pred_px[in_te_px] = road[in_te_px]
-        scored_px |= te_px
-        tested |= in_te & cell_labeled
-        fold_prf.append(metrics.score_fold(rec, cm))
-        oas.append(rec["oa"])
-        aas.append(rec["aa"])
-        per_fold.append(rec)
-        del model, tok, img
+        lab, truth = held.lab.cpu().numpy(), held.road.cpu().numpy()
+        cm = np.bincount(truth[lab].astype(np.int64) * 2 + road[lab], minlength=4).reshape(2, 2)
+        prf = metrics.score_fold(rec, cm)
+        yield {"scene": held.name, "rec": rec, "cm": cm, "prf": prf, "pred_px": road.astype(np.int8),
+               "scored_px": lab, "n_params": n_params}
+        del model, norm
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-    summary = metrics.summarize_folds("road", class_ids, confusion, per_fold, fold_prf, oas, aas, len(folds))
+
+def fold_summary(res: dict, cfg: DecoderConfig, in_dim: int, patch: int) -> dict:
+    """The per-scene ``metrics.json`` content for one scored fold of :func:`loso_folds`.
+
+    Same layout as :func:`eodino.metrics.summarize_folds` (one fold, so no ``*_std``), counted in
+    PIXELS, with the two classes ``0`` = labeled not-road and the scene's road class id.
+    """
+    rec = res["rec"]
+    summary = metrics.summarize_folds("road", [0, rec["road_class"]], res["cm"], [rec], [res["prf"]],
+                                      [rec["oa"]], [rec["aa"]], 1)
     summary.update({
         "metric_unit": "pixel",                       # confusion / support / P / R / F1 count pixels
         "class_names": ["not road", "road"],
-        "n_scored_px": int(confusion.sum()),
-        "n_scored_tiles": int(tested.sum()),          # distinct test patches that held a labeled pixel
-        "road_decoder": {**asdict(cfg), "in_dim": int(tokens.shape[1]), "params": int(n_params),
+        "road_class": rec["road_class"],
+        "n_scored_px": int(res["cm"].sum()),          # = n_scored_tiles (kept so both names resolve)
+        "evaluation": "leave-one-scene-out",
+        "split": {"scheme": "leave-one-scene-out", "held_out": rec["held_out"],
+                  "train_scenes": rec["train_scenes"], "seed": cfg.seed},
+        "road_decoder": {**asdict(cfg), "in_dim": int(in_dim), "params": int(res["n_params"]),
                          "upsample_factors": upsample_factors(patch), "spectral_channels": 3},
     })
-    return summary, pred_px, scored_px
+    return summary

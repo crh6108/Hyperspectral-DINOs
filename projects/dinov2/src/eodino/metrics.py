@@ -1,43 +1,37 @@
 """
-metrics — score how well DINOv2 patch embeddings separate the ground-truth classes.
+metrics -- score the road head and draw its reports.
 
-Setup (all decided in :mod:`eodino.tiling` and ``scripts/infer.py``):
-  * a scene is cropped to a whole number of patches; each patch is one TILE with one
-    embedding vector and (when enough of it is labeled) one class label;
-  * the tiles are randomly split into TRAIN and TEST (or into k cross-validation folds);
-  * a small "head" is fitted on the train tiles and asked to label the test tiles.
+The scoring itself is done in :mod:`eodino.road_decoder` (leave-one-scene-out, per PIXEL);
+this module holds what that needs to turn a fold's confusion matrix into numbers and pictures:
 
-Three heads are available (``--head``); the DINOv2 backbone itself is never changed:
-  - ``mlp``    : a small neural network (scikit-learn ``MLPClassifier``).  [default]
-  - ``logreg`` : logistic regression, a single linear layer (``LogisticRegression``).
-  - ``road``   : a fixed tiny MLP with one hidden layer of 2 units (``MLPClassifier``) on the tile
-                 embeddings. NOTE: ``scripts/infer.py --head road`` no longer uses this one; it
-                 runs the pixel-level upsampling decoder in :mod:`eodino.road_decoder` (whose
-                 per-pixel head is the same 2-unit MLP). This tile version is kept so
-                 :func:`evaluate_folds` still accepts every name in ``HEADS``.
-  - ``kmeans`` : unsupervised KMeans clusters, each named after the class it overlaps most
-                 in the TRAIN tiles (Hungarian matching) -- see :class:`KMeansHead`.
+  - :func:`load_labels`                   read a per-pixel ground-truth raster,
+  - :func:`score_fold` / :func:`summarize_folds`  one fold's OA / AA / macro precision, recall, F1
+                                          from its confusion matrix, then the JSON summary,
+  - :class:`MseAccumulator`               feature-reconstruction error of the picture panel,
+  - :func:`save_report`                   ``metrics.png`` (confusion matrix + per-class recall),
+  - :func:`save_loss_plot`                the decoder's training loss, every fold on one plot.
+  - :func:`save_scene_loss_plots`         one fold's loss as two pictures: the true per-step loss and
+                                          its running (trailing) mean,
+  - :func:`save_average_loss_plots`       the same two pictures averaged over every fold.
 
-Reported (see :func:`evaluate_folds`):
-  - overall accuracy (OA)  : share of test tiles labeled correctly,
+Reported (see :func:`summarize_folds`):
+  - overall accuracy (OA)  : share of test pixels labeled correctly,
   - average accuracy (AA)  : mean of the per-class recalls (rare classes count equally),
-  - precision / recall / F1: macro-averaged (every class counts equally), mean and std over
-                             the folds, plus the same three per class (``class_precision`` ...).
-                             Macro recall equals AA; micro P / R / F1 would all equal OA,
-                             so only the macro versions are stored (see :func:`_prf`),
+  - precision / recall / F1: macro-averaged (every class counts equally), plus the same three per
+                             class (``class_precision`` ...). Macro recall equals AA; micro P / R / F1
+                             would all equal OA, so only the macro versions are stored (see :func:`_prf`),
   - class accuracy         : per-class recall, pooled over all folds,
   - confusion matrix       : rows = true class, cols = predicted class, summed over folds,
   - feature-reconstruction MSE (:class:`MseAccumulator`): the 3-component feature PCA (as
-    RGB, upsampled) compared with the input tile, on foreground pixels, in [0,1] units.
+    RGB, upsampled) compared with the input image, on foreground pixels, in [0,1] units.
 
 Caveat on the MSE: feature-PCA components have arbitrary sign and order, so they are not
 aligned with the input PCA channels. ``mse`` is the literal comparison; ``mse_aligned``
 first fits the best affine map recon -> input (least squares), which removes that
 arbitrariness and is the more interpretable number.
 
-Honesty note: the encoder sees the whole scene (so test tiles' pixels are visible to it as
-context, with no labels), and neighbouring tiles look alike, so scores are somewhat
-optimistic. That is the usual dense-probe protocol; compare runs against each other.
+Honesty note: the encoder sees the whole scene (so the held-out scene's pixels are visible to it
+as context, with no labels), so scores are somewhat optimistic. Compare runs against each other.
 """
 from __future__ import annotations
 
@@ -48,7 +42,6 @@ from typing import Optional
 import numpy as np
 
 LABEL_EXTS = (".mat", ".npy", ".npz", ".tif", ".tiff", ".png")
-HEADS = ("mlp", "logreg", "kmeans", "road")
 
 
 # --------------------------------------------------------------------------- #
@@ -88,14 +81,6 @@ def load_labels(path: str | Path, key: Optional[str] = None) -> np.ndarray:
     return np.rint(arr).astype(np.int64)
 
 
-def find_label_files(labels: str | Path) -> dict[str, Path]:
-    """``{tile stem: label file}``. A single file is keyed ``"*"`` (whole scene)."""
-    p = Path(labels)
-    if p.is_file():
-        return {"*": p}
-    return {f.stem: f for f in sorted(p.rglob("*")) if f.suffix.lower() in LABEL_EXTS}
-
-
 # --------------------------------------------------------------------------- #
 # Reconstruction MSE (no labels needed)
 # --------------------------------------------------------------------------- #
@@ -126,73 +111,7 @@ class MseAccumulator:
 
 
 # --------------------------------------------------------------------------- #
-# Heads: what gets trained on the train tiles
-# --------------------------------------------------------------------------- #
-class KMeansHead:
-    """KMeans used as a classifier, so it can be scored on held-out tiles like the others.
-
-    ``fit``     : cluster the TRAIN embeddings into ``n_clusters`` groups, then name each
-                  cluster after a class using only the TRAIN labels (Hungarian matching:
-                  the one-to-one pairing of clusters and classes with the most overlap).
-                  A cluster left without a partner takes the class it overlaps most.
-    ``predict`` : assign each test embedding to its nearest cluster, then output that
-                  cluster's class. The test labels are never used to name clusters, so
-                  unlike matching on the test data this is a fair score.
-    """
-
-    def __init__(self, n_clusters: int, seed: int = 0):
-        self.n_clusters = n_clusters
-        self.seed = seed
-
-    def fit(self, X: np.ndarray, y: np.ndarray) -> "KMeansHead":
-        from scipy.optimize import linear_sum_assignment  # lazy
-        from sklearn.cluster import KMeans                # lazy
-
-        classes = np.unique(y)                                       # classes seen in train
-        k = min(self.n_clusters, len(X))
-        self.km_ = KMeans(n_clusters=k, n_init=10, random_state=self.seed).fit(X)
-        cls_idx = np.searchsorted(classes, y)                        # class -> 0..n_classes-1
-        overlap = np.zeros((k, len(classes)), dtype=np.int64)        # overlap[c, j] = train
-        np.add.at(overlap, (self.km_.labels_, cls_idx), 1)           # patches in cluster c with class j
-        # Default: each cluster takes its most-overlapping class (the most common class
-        # overall if the cluster is empty) ...
-        most_common = np.bincount(cls_idx).argmax()
-        best = np.where(overlap.sum(axis=1) > 0, overlap.argmax(axis=1), most_common)
-        # ... then the Hungarian pairing overrides it with the best one-to-one assignment.
-        rows, cols = linear_sum_assignment(-overlap)
-        best[rows] = cols
-        self.cluster_to_class_ = classes[best]                       # back to real class ids
-        return self
-
-    def predict(self, X: np.ndarray) -> np.ndarray:
-        return self.cluster_to_class_[self.km_.predict(X)]
-
-
-def build_head(name: str, n_classes: int, hidden: tuple[int, ...] = (512, 128), seed: int = 0):
-    """A fresh, untrained head plus whether its inputs should be standardized first.
-
-    Returns ``(estimator, scale_inputs)``. A new object is built for every fold so no fold
-    can reuse what another fold learned. The MLP and logistic regression need scaled
-    inputs; KMeans is run on the raw embeddings, as the project's KMeans baseline always was.
-    """
-    if name == "mlp":
-        from sklearn.neural_network import MLPClassifier        # lazy
-        # hidden layers + scikit-learn's softmax output layer over the classes
-        return MLPClassifier(hidden_layer_sizes=tuple(hidden), max_iter=1000, random_state=seed), True
-    if name == "road":
-        from sklearn.neural_network import MLPClassifier        # lazy
-        # fixed tiny MLP: one hidden layer of 2 units; ignores ``hidden`` / --mlp-hidden
-        return MLPClassifier(hidden_layer_sizes=(2,), max_iter=1000, random_state=seed), True
-    if name == "logreg":
-        from sklearn.linear_model import LogisticRegression     # lazy
-        return LogisticRegression(max_iter=1000), True
-    if name == "kmeans":
-        return KMeansHead(n_clusters=n_classes, seed=seed), False
-    raise ValueError(f"unknown head {name!r}; choose from {HEADS}")
-
-
-# --------------------------------------------------------------------------- #
-# Train / test scoring
+# Scoring one fold
 # --------------------------------------------------------------------------- #
 def _accuracies(cm: np.ndarray) -> tuple[np.ndarray, float, float]:
     """From a confusion matrix: per-class recall, overall accuracy, average accuracy."""
@@ -244,101 +163,12 @@ def _spread(values: list[np.ndarray]) -> tuple[list, list]:
         std.append(float(v.std()) if len(v) > 1 else None)      # np.std = population std, like oa_std
     return mean, std
 
-def evaluate_folds(
-    X: np.ndarray,
-    y: np.ndarray,
-    folds: list[tuple[np.ndarray, np.ndarray]],
-    class_ids: list[int],
-    head: str = "mlp",
-    hidden: tuple[int, ...] = (512, 128),
-    seed: int = 0,
-    pred_out: Optional[np.ndarray] = None,
-) -> dict:
-    """Train the head on each fold's train tiles and score it on that fold's test tiles.
-
-    ``pred_out`` (optional, ``(N,)`` int array pre-filled with -1) receives each scored test
-    tile's predicted class id, in place. With CV every tile is tested once, so it ends up
-    holding one prediction per labeled tile; with a single split only the test tiles are set.
-
-    ``X`` is ``(N, C)``: one embedding per tile of the scene (ALL tiles, in row-major grid
-    order). ``y`` is ``(N,)``: that tile's class id, or ``-1`` when unlabeled. ``folds`` is
-    a list of ``(train_idx, test_idx)`` index arrays over the N tiles (from
-    :func:`eodino.tiling.make_folds`). Only labeled tiles are used to train or to score.
-
-    For every fold: standardize on the train tiles (when the head needs it), fit a fresh
-    head, predict the test tiles, count a confusion matrix, and record that fold's OA / AA
-    plus how many tiles landed on each side. A fold whose train side has fewer than two
-    classes cannot be fitted and is recorded as skipped.
-
-    Returns a JSON-friendly summary: OA / AA as the mean over scored folds (``*_std`` is
-    ``None`` with a single fold), per-class recall and the confusion matrix pooled over
-    folds, and one ``per_fold`` record per fold.
-    """
-    from sklearn.preprocessing import StandardScaler   # lazy
-
-    class_ids = sorted(int(c) for c in class_ids)
-    k = len(class_ids)
-    # class id -> row/column number in the confusion matrix (ids like 3, 7, 12 -> 0, 1, 2)
-    lut = np.full(max(class_ids) + 1, -1, dtype=np.int64)
-    lut[class_ids] = np.arange(k)
-
-    labeled = y >= 0
-    if labeled.sum() < 2 or np.unique(y[labeled]).size < 2:
-        raise ValueError(f"need >= 2 classes among labeled tiles; got "
-                         f"{np.unique(y[labeled]).size} classes in {int(labeled.sum())} tiles")
-
-    confusion = np.zeros((k, k), dtype=np.int64)       # pooled over folds
-    per_fold, oas, aas = [], [], []
-    fold_prf = []                                      # per scored fold: (precision, recall, f1) per class
-    for n, (tr_all, te_all) in enumerate(folds, start=1):
-        tr = tr_all[labeled[tr_all]]                   # labeled tiles on each side
-        te = te_all[labeled[te_all]]
-        rec = {
-            "fold": n,
-            "train_tiles": int(len(tr_all)), "test_tiles": int(len(te_all)),
-            "labeled_train": int(len(tr)), "labeled_test": int(len(te)),
-            "missing_in_train": [c for c in class_ids if not (y[tr] == c).any()],
-            "missing_in_test": [c for c in class_ids if not (y[te] == c).any()],
-            "oa": None, "aa": None, "precision": None, "recall": None, "f1": None,
-            "skipped": None,
-        }
-        if np.unique(y[tr]).size < 2:
-            rec["skipped"] = "fewer than 2 classes among labeled train tiles"
-        elif len(te) == 0:
-            rec["skipped"] = "no labeled test tiles"
-        if rec["skipped"]:
-            per_fold.append(rec)
-            continue
-
-        clf, scale = build_head(head, k, hidden, seed)
-        Xtr, Xte = X[tr], X[te]
-        if scale:                                      # fit the scaler on TRAIN only
-            scaler = StandardScaler().fit(Xtr)
-            Xtr, Xte = scaler.transform(Xtr), scaler.transform(Xte)
-        clf.fit(Xtr, y[tr])
-        pred = clf.predict(Xte)
-        if pred_out is not None:
-            pred_out[te] = pred
-
-        # Count (true, predicted) pairs: pair (g, p) becomes the single number g*k + p,
-        # np.bincount counts each number, and reshape turns the counts into a k x k table.
-        g, p = lut[y[te]], lut[pred]
-        cm = np.bincount(g * k + p, minlength=k * k).reshape(k, k)
-        confusion += cm
-        fold_prf.append(score_fold(rec, cm))
-        oas.append(rec["oa"])
-        aas.append(rec["aa"])
-        per_fold.append(rec)
-
-    return summarize_folds(head, class_ids, confusion, per_fold, fold_prf, oas, aas, len(folds))
-
 
 def score_fold(rec: dict, cm: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fill one fold record's OA / AA / macro precision, recall, F1 from its confusion matrix.
 
     Returns the per-class ``(precision, recall, f1)`` arrays, which :func:`summarize_folds`
-    needs for the per-class mean / std. Shared by :func:`evaluate_folds` (tile heads) and
-    :mod:`eodino.road_decoder` (pixel-level road decoder), so both write the same JSON.
+    needs for the per-class mean / std. Called by :mod:`eodino.road_decoder` for every fold.
     """
     _, rec["oa"], rec["aa"] = _accuracies(cm)
     prec, rec_, f1 = _prf(cm)
@@ -423,12 +253,13 @@ def save_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
     acc = np.array([np.nan if a is None else a for a in summary["class_accuracy"]])
     labels = [str(i) for i in ids]
     folds = summary["n_folds"]
-    split = "1 split" if folds == 1 else f"{folds}-fold CV"
+    split = summary.get("evaluation") or ("1 split" if folds == 1 else f"{folds}-fold CV")
+    unit = "pixels" if summary.get("metric_unit") == "pixel" else "tiles"
 
     fig = plt.figure(figsize=(13, 6.6), facecolor=_SURFACE)
     gs = fig.add_gridspec(2, 2, height_ratios=[0.16, 1], width_ratios=[1.15, 1],
                           left=0.06, right=0.97, top=0.93, bottom=0.10, hspace=0.30, wspace=0.28)
-    fig.suptitle(title or "Patch-classification metrics", x=0.06, y=0.985, ha="left",
+    fig.suptitle(title or "Road-detection metrics", x=0.06, y=0.985, ha="left",
                  fontsize=13, color=_INK, fontweight="bold")
 
     # headline figures -------------------------------------------------------
@@ -438,7 +269,7 @@ def save_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
         ("Overall accuracy", _pm(summary["overall_accuracy"], summary.get("oa_std"))),
         ("Average class accuracy", _pm(summary["average_accuracy"], summary.get("aa_std"))),
         ("Head / evaluation", f"{summary['classifier']} / {split}"),
-        ("Test tiles scored", f"{summary['n_scored_tiles']:,}"),
+        (f"Test {unit} scored", f"{summary['n_scored_px' if unit == 'pixels' else 'n_scored_tiles']:,}"),
         ("Feature-recon MSE (aligned)", f"{summary['mse_aligned']:.4f}"),
     ]
     for j, (name, val) in enumerate(kpis):
@@ -493,3 +324,239 @@ def save_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
     fig.savefig(path, dpi=160, facecolor=_SURFACE)
     plt.close(fig)
     return path
+
+
+# --------------------------------------------------------------------------- #
+# Training-loss plot (the --head road decoder records one loss per optimizer step)
+# --------------------------------------------------------------------------- #
+# Categorical slots 1-8 in their fixed order (dataviz reference palette, light mode). A fold keeps
+# its slot whatever the others do. With more than 8 folds nothing is cycled: see save_loss_plot.
+_CAT = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+
+
+def _trailing_mean(v: np.ndarray, w: int) -> np.ndarray:
+    """Mean of the last ``w`` values at every position (fewer at the start, so no length is lost)."""
+    c = np.concatenate([[0.0], np.cumsum(v, dtype=np.float64)])
+    i = np.arange(len(v))
+    lo = np.maximum(0, i - w + 1)
+    return (c[i + 1] - c[lo]) / (i + 1 - lo)
+
+
+def _spread_labels(y: list[float], min_gap: float) -> list[float]:
+    """Move direct-label heights apart so none is closer than ``min_gap`` (order is kept)."""
+    order = sorted(range(len(y)), key=lambda j: y[j])
+    out = list(y)
+    for a, b in zip(order, order[1:]):
+        out[b] = max(out[b], out[a] + min_gap)
+    return out
+
+
+def _fold_label(fold) -> str:
+    """'Fold 3' for a fold NUMBER, the name itself for a fold that is named (e.g. a held-out scene)."""
+    return f"Fold {fold}" if isinstance(fold, (int, np.integer)) else str(fold)
+
+
+def save_loss_plot(per_fold: list[dict], out_path: str | Path, title: str = "",
+                   ylabel: str = "Training loss (weighted BCE)") -> Optional[Path]:
+    """Draw every cross-validation fold's training-loss curve on ONE set of axes; return the PNG path.
+
+    ``per_fold`` is the ``per_fold`` list of a metrics summary; a record contributes a curve when it
+    has a non-empty ``loss_curve`` (a skipped fold has ``None``). Returns ``None`` when no fold has
+    one (e.g. the tile heads, which do not record a loss), writing nothing.
+
+    Per fold: the raw per-step loss (thin, faint: each step is one whole training scene, so it jumps
+    with which scene it was) under a trailing-mean line (the trend to read). Up to 8 folds each takes one categorical
+    colour, in order, with a legend (and, up to 4, a label at the line end). Past 8 folds there are
+    not enough distinguishable hues and none is cycled: every curve is drawn in one neutral grey and
+    the folds that end HIGHEST (the ones worth a look) are drawn in colour and named. A fold keeps its
+    colour whatever the others do.
+    """
+    curves = [(r.get("fold", i + 1), np.asarray(r["loss_curve"], dtype=np.float64))
+              for i, r in enumerate(per_fold) if r.get("loss_curve")]
+    if not curves:
+        return None
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    steps = max(len(v) for _, v in curves)
+    win = max(1, steps // 15)                                  # ~7% of the run
+    many = len(curves) > len(_CAT)
+    ends = [float(_trailing_mean(v, win)[-1]) for _, v in curves]
+    if many:                                                   # grey context + the highest-ending folds in colour
+        top = sorted(range(len(curves)), key=lambda j: -ends[j])[:3]
+        colors = [_CAT[top.index(j)] if j in top else "#9a9993" for j in range(len(curves))]
+    else:
+        top = list(range(len(curves)))
+        colors = _CAT[:len(curves)]
+
+    fig, ax = plt.subplots(figsize=(8.4, 4.8), facecolor=_SURFACE)
+    labelled = len(top) <= 4 and not many                      # direct labels at the line ends need a right margin
+    longest = max((len(_fold_label(f)) for f, _ in curves), default=6)
+    right = (0.97 - min(0.30, 0.0075 * longest + 0.03)) if labelled else 0.97     # room for the longest label
+    fig.subplots_adjust(left=0.085, right=right, top=0.83, bottom=0.14)
+    ax.set_facecolor(_SURFACE)
+    smooth_end = ends
+    order = sorted(range(len(curves)), key=lambda j: j in top)    # draw the highlighted folds LAST (on top)
+    for j in order:
+        (fold, v), c = curves[j], colors[j]
+        x = np.arange(1, len(v) + 1)
+        hot = j in top
+        ax.plot(x, v, color=c, lw=0.8, alpha=0.28 if hot else 0.14, solid_capstyle="round")   # raw, every step
+        ax.plot(x, _trailing_mean(v, win), color=c, lw=2.0 if hot else 1.2, alpha=1.0 if hot else 0.8,
+                solid_capstyle="round", label=_fold_label(fold) if hot else None)
+    ax.set_ylim(0, float(max(v.max() for _, v in curves)) * 1.05)          # the true max: never clip a step
+    ax.set_xlim(1, max(steps, 2))                              # a 1-step curve would give identical limits
+    if len(top) <= 4 and not many:                             # direct labels at the line ends (the legend names them otherwise)
+        idx = sorted(top, key=lambda j: j)
+        ys = _spread_labels([smooth_end[j] for j in idx], 0.055 * ax.get_ylim()[1])
+        for j, y1 in zip(idx, ys):
+            (fold, v), c, y0 = curves[j], colors[j], smooth_end[j]
+            ax.annotate(_fold_label(fold), xy=(len(v), y0), xytext=(steps * 1.015, y1), color=_INK,
+                        fontsize=9, va="center", annotation_clip=False,
+                        arrowprops=dict(arrowstyle="-", color=c, lw=0.8, shrinkA=0, shrinkB=0)
+                        if abs(y1 - y0) > 0.02 * ax.get_ylim()[1] else None)
+    ax.set_xlabel("Optimizer step", color=_INK2, fontsize=9.5)
+    ax.set_ylabel(ylabel, color=_INK2, fontsize=9.5)
+    ax.tick_params(colors=_INK2, length=0, labelsize=8.5)
+    ax.grid(axis="y", color=_GRID, lw=0.8)
+    ax.set_axisbelow(True)
+    for name, s in ax.spines.items():
+        s.set_visible(name == "bottom")
+        s.set_color(_GRID)
+    leg = ax.legend(loc="upper right", frameon=False, fontsize=9, ncol=1 if len(top) <= 4 else 2,
+                    handlelength=1.6, labelcolor=_INK, title=None)
+    for h in leg.legend_handles:
+        h.set_linewidth(2.0)
+    fig.text(0.085, 0.955, title or "Decoder training loss", ha="left", va="top", fontsize=13,
+             color=_INK, fontweight="bold")
+    sub = (f"One curve per fold ({len(curves)}): coloured = the {len(top)} that end highest, grey = the rest.\n"
+           if many else f"One curve per fold ({len(curves)}).\n")
+    fig.text(0.085, 0.915, sub + f"Bold = trailing mean over {win} steps; faint = every step.",
+             ha="left", va="top", fontsize=9.5, color=_INK2, linespacing=1.5)
+    fig.savefig(out, dpi=160, facecolor=_SURFACE)
+    plt.close(fig)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# One fold's loss, and the average over folds: each as a TRUE (per-step) plot and a RUNNING-MEAN plot
+# --------------------------------------------------------------------------- #
+_BLUE, _GREY = _CAT[0], "#9a9993"       # series slot 1 (one fold / the mean), neutral for the folds' spread
+
+
+def _running_window(steps: int) -> int:
+    """Width of the trailing mean: ~7% of the run, the same rule save_loss_plot uses."""
+    return max(1, steps // 15)
+
+
+def _draw_loss(ax, y: np.ndarray, color: str, lw: float, label: str | None = None, band=None):
+    x = np.arange(1, len(y) + 1)
+    if band is not None:
+        ax.fill_between(x, band[0], band[1], color=_GREY, alpha=0.28, lw=0, label="min to max across folds")
+    ax.plot(x, y, color=color, lw=lw, solid_capstyle="round", label=label)
+
+
+def _loss_axes(title: str, subtitle: str, ylabel: str, steps: int, ymax: float):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(8.4, 4.8), facecolor=_SURFACE)
+    fig.subplots_adjust(left=0.085, right=0.97, top=0.83, bottom=0.14)
+    ax.set_facecolor(_SURFACE)
+    ax.set_ylim(0, ymax * 1.05)
+    ax.set_xlim(1, max(steps, 2))
+    ax.set_xlabel("Optimizer step", color=_INK2, fontsize=9.5)
+    ax.set_ylabel(ylabel, color=_INK2, fontsize=9.5)
+    ax.tick_params(colors=_INK2, length=0, labelsize=8.5)
+    ax.grid(axis="y", color=_GRID, lw=0.8)
+    ax.set_axisbelow(True)
+    for name, sp in ax.spines.items():
+        sp.set_visible(name == "bottom")
+        sp.set_color(_GRID)
+    fig.text(0.085, 0.955, title, ha="left", va="top", fontsize=13, color=_INK, fontweight="bold")
+    fig.text(0.085, 0.915, subtitle, ha="left", va="top", fontsize=9.5, color=_INK2, linespacing=1.5)
+    return fig, ax
+
+
+def save_scene_loss_plots(loss_curve, out_dir: str | Path, scene: str = "",
+                          steps_per_epoch: int | None = None) -> dict[str, Path]:
+    """Write ONE fold's training loss as two PNGs in ``out_dir``; returns ``{"true": path, "running": path}``.
+
+    ``loss_curve_true.png``     the loss of every optimizer step, as recorded (no smoothing);
+    ``loss_curve_running.png``  the trailing mean of that same curve (window = ~7% of the run, named in
+                                the subtitle). The first points average fewer steps, so no length is lost.
+    ``steps_per_epoch`` (the number of train scenes) only adds a note to the subtitle; it does not change
+    the curve. Returns ``{}`` and writes nothing when there is no curve (a skipped fold).
+    """
+    if loss_curve is None or len(loss_curve) == 0:
+        return {}
+    v = np.asarray(loss_curve, dtype=np.float64)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    win = _running_window(len(v))
+    note = f" ({steps_per_epoch} steps per epoch)" if steps_per_epoch else ""
+    name = f" -- {scene}" if scene else ""
+    paths = {}
+    for kind, y, title, sub, lw in (
+            ("true", v, f"Training loss, every step{name}",
+             f"Held-out fold{name}. One point per optimizer step{note}: the loss of one whole training scene.", 1.2),
+            ("running", _trailing_mean(v, win), f"Training loss, running mean{name}",
+             f"Held-out fold{name}. Trailing mean of the true loss over the last {win} steps{note}.", 2.0)):
+        fig, ax = _loss_axes(title, sub, "Training loss (weighted BCE)", len(v), float(y.max()))
+        _draw_loss(ax, y, _BLUE, lw)
+        p = out / f"loss_curve_{kind}.png"
+        fig.savefig(p, dpi=160, facecolor=_SURFACE)
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+        paths[kind] = p
+    return paths
+
+
+def save_average_loss_plots(per_fold: list[dict], out_dir: str | Path, title_note: str = "") -> dict[str, Path]:
+    """Average the folds' loss curves, step by step, and write two PNGs in ``out_dir``.
+
+    ``loss_average_true.png``     the mean over folds of the TRUE per-step loss, with a grey band from the
+                                  lowest to the highest fold at each step;
+    ``loss_average_running.png``  the mean over folds of each fold's RUNNING mean (so it is the average of
+                                  the smoothed curves, not a smoothing of the average), same band.
+    Every fold must have the same number of steps, because the average is taken step by step; a mismatch
+    raises ``ValueError`` and nothing is trimmed or padded. Folds without a curve (skipped) are left out and
+    counted in the subtitle. Returns ``{}`` when no fold has a curve.
+    """
+    curves = [np.asarray(r["loss_curve"], dtype=np.float64) for r in per_fold if r.get("loss_curve")]
+    skipped = len(per_fold) - len(curves)
+    if not curves:
+        return {}
+    steps = {len(c) for c in curves}
+    if len(steps) != 1:
+        raise ValueError(f"cannot average loss curves of different lengths: {sorted(steps)}")
+    n = steps.pop()
+    win = _running_window(n)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    k = len(curves)
+    extra = f" ({skipped} skipped fold(s) left out)" if skipped else ""
+    paths = {}
+    for kind, stack, title, sub, lw in (
+            ("true", np.stack(curves), "Average training loss over folds, every step",
+             f"Mean over {k} folds of the true per-step loss{extra}. Band = lowest to highest fold at each step.", 1.2),
+            ("running", np.stack([_trailing_mean(c, win) for c in curves]), "Average training loss over folds, running mean",
+             f"Mean over {k} folds of each fold's trailing mean (last {win} steps){extra}. "
+             "Band = lowest to highest fold.", 2.0)):
+        mean = stack.mean(axis=0)
+        lo, hi = stack.min(axis=0), stack.max(axis=0)
+        fig, ax = _loss_axes(title + (f" -- {title_note}" if title_note else ""), sub, "Training loss (weighted BCE)",
+                             n, float(hi.max()))
+        _draw_loss(ax, mean, _BLUE, lw, label=f"mean of {k} folds", band=(lo, hi))
+        leg = ax.legend(loc="upper right", frameon=False, fontsize=9, labelcolor=_INK, handlelength=1.6)
+        for h in leg.legend_handles:
+            h.set_linewidth(2.0)
+        p = out / f"loss_average_{kind}.png"
+        fig.savefig(p, dpi=160, facecolor=_SURFACE)
+        import matplotlib.pyplot as plt
+        plt.close(fig)
+        paths[kind] = p
+    return paths
