@@ -46,7 +46,7 @@ def make_scene(name, road_class, seed=0, grid=(4, 4), invert=False, unlabeled_co
     # Tokens like a real backbone's: similar pixels give similar tokens, in EVERY scene. Channel 0 is the
     # share of bright pixels in the patch; the other five are small independent noise. (Tokens that are
     # LARGE independent noise per scene are not realistic: with ~30 patches per scene the decoder
-    # memorizes those random vectors and then fails on a held-out scene's fresh noise -- not a LOSO bug.)
+    # memorizes those random vectors and then fails on a validation scene's fresh noise -- not a LOSO bug.)
     frac = (img[..., 0] > 100).reshape(gh, P, gw, P).mean(axis=(1, 3)).reshape(-1)
     tokens = np.column_stack([frac, rng.normal(0, 0.05, (gh * gw, 5))]).astype(np.float32)
     return rd.SceneData(name, road_class, tokens, img, gt, grid, P)
@@ -151,7 +151,7 @@ def test_device_scene_counts_labeled_and_road_pixels_with_its_own_road_class():
 def test_norm_pools_the_TRAIN_scenes_only_and_matches_a_direct_computation():
     a, b, c = scenes3()
     da, db, dc = (rd.DeviceScene(s, CPU) for s in (a, b, c))
-    norm = rd.Norm.from_scenes([da, db], CPU)                   # c is held out: it must not move the statistics
+    norm = rd.Norm.from_scenes([da, db], CPU)                   # c is the validation scene: it must not move the statistics
     toks = np.concatenate([a.tokens, b.tokens]).astype(np.float64)
     assert np.allclose(norm.t_mu.view(-1).numpy(), toks.mean(axis=0), atol=1e-5)
     assert np.allclose(norm.t_sd.view(-1).numpy(), toks.std(axis=0) + 1e-6, atol=1e-5)
@@ -159,7 +159,7 @@ def test_norm_pools_the_TRAIN_scenes_only_and_matches_a_direct_computation():
     assert np.allclose(norm.i_mu.view(-1).numpy(), px.mean(axis=0), atol=1e-5)
     assert np.allclose(norm.i_sd.view(-1).numpy(), px.std(axis=0) + 1e-6, atol=1e-5)
     with_c = rd.Norm.from_scenes([da, db, dc], CPU)
-    assert not torch.allclose(norm.t_mu, with_c.t_mu)           # including the held-out scene WOULD change them
+    assert not torch.allclose(norm.t_mu, with_c.t_mu)           # including the validation scene WOULD change them
 
 
 # --------------------------------------------------------------------------- #
@@ -183,6 +183,37 @@ def test_fit_decoder_records_one_falling_loss_per_step_and_learns_from_pixels_ac
     out = rd.fit_decoder(rd.RoadDecoder(6, P, width=16, spec_width=8), train, norm,
                          rd.DecoderConfig(width=16, epochs=1), np.random.default_rng(0))
     assert isinstance(out, rd.RoadDecoder) and not out.training
+
+
+def test_fit_decoder_scores_the_validation_scene_every_val_every_steps_without_changing_training():
+    torch.manual_seed(0)
+    a, b, c = (rd.DeviceScene(s, CPU) for s in scenes3())
+    train, norm = [a, b], rd.Norm.from_scenes([a, b], CPU)
+    cfg = rd.DecoderConfig(width=16, spec_width=8, epochs=10, lr=5e-3, val_every=4)      # 20 steps -> 5 val points
+
+    def run(val):
+        torch.manual_seed(1)
+        hist, vhist = [], []
+        rd.fit_decoder(rd.RoadDecoder(6, P, width=16, spec_width=8), train, norm, cfg,
+                       np.random.default_rng(0), history=hist, val=val, val_history=vhist)
+        return hist, vhist
+
+    hist, vhist = run(c)
+    assert len(vhist) == 20 // 4 and all(np.isfinite(vhist)) and all(v > 0 for v in vhist)
+    assert vhist[-1] < vhist[0]                                      # the validation loss falls as the decoder learns
+    hist_off, vhist_off = run(None)
+    assert vhist_off == [] and hist_off == hist                      # watching the validation scene changes nothing
+    off = rd.DecoderConfig(width=16, spec_width=8, epochs=10, val_every=0)
+    v0 = []
+    rd.fit_decoder(rd.RoadDecoder(6, P, width=16, spec_width=8), train, norm, off, np.random.default_rng(0),
+                   val=c, val_history=v0)
+    assert v0 == []                                                  # val_every = 0 turns it off
+
+
+def test_loso_folds_records_the_validation_curve_with_its_spacing():
+    cfg = rd.DecoderConfig(width=8, spec_width=4, epochs=4, val_every=2)
+    res = next(rd.loso_folds(scenes3(), cfg, CPU))
+    assert res["rec"]["val_every"] == 2 and len(res["rec"]["val_loss_curve"]) == len(res["rec"]["loss_curve"]) // 2
 
 
 def test_fit_decoder_loss_ignores_unlabeled_pixels():
@@ -272,7 +303,7 @@ def test_loso_makes_one_fold_per_scene_each_trained_without_its_own_scene():
         assert sorted(rec["train_scenes"] + [r["scene"]]) == ["A", "B", "C"]
         assert len(rec["loss_curve"]) == CFG.epochs * 2 and rec["skipped"] is None      # 2 train scenes per fold
         held = next(s for s in scenes if s.name == r["scene"])
-        assert rec["test_px"] == int((held.gt > 0).sum())                  # scored on the WHOLE held-out scene
+        assert rec["test_px"] == int((held.gt > 0).sum())                  # scored on the WHOLE validation scene
         assert rec["train_px"] == sum(int((s.gt > 0).sum()) for s in scenes if s.name != r["scene"])
         assert r["cm"].sum() == rec["test_px"] == int(r["scored_px"].sum())
         assert r["pred_px"].shape == held.gt.shape and set(np.unique(r["pred_px"])) <= {0, 1}
@@ -280,7 +311,7 @@ def test_loso_makes_one_fold_per_scene_each_trained_without_its_own_scene():
 
 
 def test_loso_never_trains_on_the_held_out_scenes_labels():
-    # Scene C's labels say the OPPOSITE of A, B and D (road = the dark part). Held out, C is scored by a
+    # Scene C's labels say the OPPOSITE of A, B and D (road = the dark part). As the validation scene, C is scored by a
     # decoder that only ever saw "bright = road", so it must get C mostly WRONG. Had C's own labels leaked
     # into training, the decoder could fit them and C's accuracy would be high.
     scenes = [make_scene("A", 1, seed=1), make_scene("B", 5, seed=2), make_scene("D", 2, seed=4),

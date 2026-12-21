@@ -19,7 +19,7 @@ images (local folder, or ARL GovCloud S3 via pca_dataset.sync -> aws.sync_prefix
         └─ road_decoder.loso_folds   LEAVE ONE SCENE OUT over the 13 road scenes: for each scene,
                                      train on the other 12 (patch tokens upsampled to pixels,
                                      fused with the pixels' spectral values, MLP(2) per pixel),
-                                     score on the held-out scene per PIXEL
+                                     score on the validation scene per PIXEL
               └─ metrics.score_fold / summarize_folds / save_report / save_loss_plot
                                      -> metrics.json, metrics.png, loss.png, road masks
 ```

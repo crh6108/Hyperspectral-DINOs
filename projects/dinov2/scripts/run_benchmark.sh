@@ -21,7 +21,7 @@
 # The only head is the road decoder (patch embeddings upsampled to pixels, fused with each pixel's
 # spectral values, classified by an MLP with a 2-unit hidden layer). The only protocol is
 # leave-one-scene-out: for each of the 13 scenes in configs/HS-SingleScene-RoadDet.txt, a fresh
-# decoder is trained on the labeled pixels of the other 12 and scored on the held-out scene. Per scene
+# decoder is trained on the labeled pixels of the other 12 and scored on the validation scene. Per scene
 # you get road_pred.png / road_gt.png / road_compare.png and metrics.json; per run one loss.png (the
 # decoder's training loss per step, every fold on one plot) and one workbook.
 #

@@ -7,10 +7,10 @@ Collect every scene's metrics.json under a trial folder into ONE Excel workbook.
 The run is leave-one-scene-out: each scene is one FOLD, scored by a decoder trained on the other
 scenes. One sheet per benchmark, plus an overview sheet and a run-info sheet:
 
-  Overall      one row per held-out scene: OA, AA, precision, recall, F1, feature-reconstruction
+  Overall      one row per validation scene: OA, AA, precision, recall, F1, feature-reconstruction
                MSE, pixel counts, pixels removed by cropping -- and a last row "MEAN over N scenes"
-               with each metric as "mean ± std" ACROSS the held-out scenes (the LOSO headline)
-  <Scene>      one sheet PER held-out scene: its headline numbers, per-class (not-road / road)
+               with each metric as "mean ± std" ACROSS the validation scenes (the LOSO headline)
+  <Scene>      one sheet PER validation scene: its headline numbers, per-class (not-road / road)
                recall / precision / F1, the confusion matrix, and its fold record
   run_info     model, weights, head, evaluation scheme, seed, patch size
 
@@ -37,18 +37,18 @@ PM = "±"                                    # plus-or-minus sign used between a
 NOTE_PIXELS = ("Pixels removed = border rows/columns cropped (split between top/bottom and "
                "left/right, centered) so each scene is a whole number of patch x patch tiles.")
 NOTE_TILES = ("train_px / test_px count LABELED pixels: the pixels of the other scenes the decoder was "
-              "trained on, and the held-out scene's own labeled pixels it is scored on.")
+              "trained on, and the validation scene's own labeled pixels it is scored on.")
 NOTE_METRICS = ("OA = overall accuracy (share of test pixels correct). Recall = of the pixels that ARE "
                 "a class, the share found; Precision = of the pixels the decoder CALLED a class, the "
                 "share that really are; F1 = harmonic mean of the two. Precision / Recall / F1 here "
                 "are MACRO averages over the two classes (not-road, road), so the rare road class "
                 "counts as much as the common one: macro recall is the same number as AA. "
                 "Micro-averaged precision / recall / F1 all equal OA for single-label pixels.")
-NOTE_STD = (f"'a {PM} b' = mean {PM} standard deviation across the held-out scenes (population std; "
+NOTE_STD = (f"'a {PM} b' = mean {PM} standard deviation across the validation scenes (population std; "
             "MEAN row only). A single scene is one fold and has no spread, so it shows the bare value.")
 NOTE_LOSO = ("Leave-one-scene-out: each row is scored by a decoder trained on the OTHER scenes, never on "
              "the row's own scene. Every scene has its own 3-channel PCA, so the pixel branch faces a "
-             "domain shift on the held-out scene.")
+             "domain shift on the validation scene.")
 
 
 # --------------------------------------------------------------------------- #
@@ -238,7 +238,7 @@ def scene_sheet(scene, s):
     """One benchmark: headline metrics, per-class metrics, confusion matrix, per-fold scores."""
     rows, bold = [], set()
     n_folds, scored_folds = s.get("n_folds"), s.get("n_folds_scored")
-    how = (f"held out of the other scenes ({s.get('evaluation')})" if s.get("evaluation")
+    how = (f"validation scene, trained on the other scenes ({s.get('evaluation')})" if s.get("evaluation")
            else ("single split" if n_folds == 1 else f"{scored_folds}/{n_folds} folds scored, mean {PM} std"))
     unit = "pixels" if s.get("metric_unit") == "pixel" else "tiles"
 
@@ -288,7 +288,7 @@ def scene_sheet(scene, s):
 
     # per-fold ---------------------------------------------------------------------------------
     bold.add(len(rows))
-    rows.append(["fold", "held out", "train_px", "test_px", "road px (train)", "road px (test)",
+    rows.append(["fold", "validation scene", "train_px", "test_px", "road px (train)", "road px (test)",
                  "OA", "AA", "Precision (macro)", "Recall (macro)", "F1 (macro)",
                  "classes missing from train", "classes missing from test", "skipped because"])
     for r in s.get("per_fold") or []:

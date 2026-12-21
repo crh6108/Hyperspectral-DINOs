@@ -219,7 +219,7 @@ def test_infer_loso_end_to_end_and_workbook():
             gt_png = np.asarray(Image.open(d / "road_gt.png"))
             cropped = np.load(bench / name / "labels" / f"{name}.npy")
             assert ((gt_png == 255) == (cropped == road)).all()                     # GT mask = exactly this scene's road class
-            # the held-out scene is predicted EVERYWHERE (all pixels), not only where it is labeled
+            # the validation scene is predicted EVERYWHERE (all pixels), not only where it is labeled
             assert (np.load(d / "road_pred.npy").shape == cropped.shape)
 
         sys.argv = ["summarize_trial.py", str(out)]
@@ -249,7 +249,7 @@ def test_infer_loso_end_to_end_and_workbook():
         sa = wb["SceneA"]                                                          # a scene's own sheet
         cells = [[c.value for c in r] for r in sa.iter_rows()]
         flat = " ".join(str(v) for r in cells for v in r if v is not None)
-        assert "Confusion matrix" in flat and "classes missing from train" in flat and "held out" in flat
+        assert "Confusion matrix" in flat and "classes missing from train" in flat and "validation" in flat
         start = next(i for i, r in enumerate(cells) if r[0] == "class id")
         assert cells[start][2:5] == ["Recall", "Precision", "F1"]
         assert [r[0] for r in cells[start + 1:start + 3]] == [0, 1]                # not-road, then this scene's road class

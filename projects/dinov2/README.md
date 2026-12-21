@@ -14,9 +14,9 @@ Track 1 (optional)   SSL pretraining on UNLABELED PCA tiles  ──►  new weig
 Track 2              frozen DINOv2 (Meta's weights, or Track 1's) ◄──┘
                        └─► 1 embedding per patch, for every scene
                             ─► leave-one-scene-out: train the road decoder on 12 scenes,
-                               score it per pixel on the held-out one (13 folds)
+                               score it per pixel on the validation one (13 folds)
                             ─► metrics.json / metrics.png / road masks / 2 loss plots per scene,
-                               loss.png + 2 fold-average loss plots per run
+                               loss.png + val_loss.png + 2 fold-average loss plots per run
                             ─► ONE workbook per run  (<run>.xlsx, one sheet per scene + a MEAN row;
                                          OA / AA / precision / recall / F1, mean ± std across scenes)
 ```
@@ -95,7 +95,7 @@ The road decoder trains on **whole scenes**: one optimizer step is one forward/b
 entire training scene (all of its labeled pixels, once), and an epoch visits every training scene
 once in a shuffled order. A fold with 12 training scenes therefore takes 12 steps per epoch
 (`--decoder-epochs`, default 25 = 300 steps). Nothing is cropped, so no region is repeated. Prediction
-is also one pass over the whole held-out scene.
+is also one pass over the whole validation scene.
 
 `--scratch` trains the SSL model from random initialization (`pretrain_ssl.py --from-scratch`,
 long schedule in `configs/ssl_scratch_vitl14.yaml`) and then scores it exactly like any other
@@ -114,7 +114,7 @@ python scripts/summarize_trial.py outputs/<run>                # -> outputs/<run
 python scripts/push_results.py --local outputs/<run> --exclude "*.pth"   # (S3)
 ```
 `infer.py` embeds every scene once, then runs one fold per scene: a fresh decoder is trained on the
-labeled pixels of the other scenes and scored on every labeled pixel of the held-out one (road vs
+labeled pixels of the other scenes and scored on every labeled pixel of the validation one (road vs
 labeled not-road; each scene's road class id comes from `configs/HS-SingleScene-RoadDet.txt`). The
 decoder's training loss for every fold is drawn on one plot, `outputs/<run>/loss.png`.
 
@@ -128,6 +128,7 @@ whole training scene):
 | `loss_average_true.png` | `outputs/<run>/` (next to the `.xlsx`) | mean over folds of the true loss, step by step, with a lowest-to-highest band |
 | `loss_average_running.png` | `outputs/<run>/` | mean over folds of each fold's running mean, with the same band |
 | `loss.png` | `outputs/<run>/` | every fold's curve on one set of axes |
+| `val_loss.png` | `outputs/<run>/` | same layout, for the validation loss, i.e. the validation scene's loss (same weighted BCE), scored every `--val-every` (default 4) optimizer steps; `--val-every 0` turns it off. Watched only, never used to stop or pick weights |
 
 The per-scene files are written as soon as that fold finishes. The averages need every fold to have the
 same number of steps (always true here: 12 train scenes per fold) and are refused otherwise.
@@ -149,16 +150,16 @@ openpyxl (the last only to read the workbook back). Real S3 access and real DINO
 **not** covered; test those on the EC2 box.
 
 ## How to read the results
-- Everything is counted in **pixels**: road vs labeled not-road. `OA` = share of the held-out
+- Everything is counted in **pixels**: road vs labeled not-road. `OA` = share of the validation
   scene's labeled pixels called correctly; `AA` = mean of the two per-class recalls; precision /
   recall / F1 are macro-averaged over the two classes. Road is rare, so read AA / F1, not OA alone.
-- Each scene's row is a held-out score; the **MEAN row** of the workbook's `Overall` sheet is
+- Each scene's row is a validation score; the **MEAN row** of the workbook's `Overall` sheet is
   `mean ± std` across scenes, which is the number to report.
 - Every scene has its **own** 3-channel PCA, so channel *k* of one scene is not the same spectral
   direction as channel *k* of another. The decoder's pixel branch therefore meets a domain shift on
-  the held-out scene; that is part of what leave-one-scene-out measures.
+  the validation scene; that is part of what leave-one-scene-out measures.
 - Scores are **not comparable** with any earlier tile-level or patch-split runs (see `Old/`).
-- The encoder sees the whole held-out scene (its pixels, never its labels) as context, so scores are
+- The encoder sees the whole validation scene (its pixels, never its labels) as context, so scores are
   somewhat optimistic. Compare runs against each other rather than against an absolute bar.
 
 ## ARL Bitbucket mirror

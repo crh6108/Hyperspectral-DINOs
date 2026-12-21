@@ -10,7 +10,7 @@ Pipeline
     Track 2:  frozen DINOv2 (Meta's weights, or Track 1's) ─► one embedding per patch, per scene
                 ─► LEAVE ONE SCENE OUT over the 13 road benchmarks: train the road decoder
                    (patch tokens upsampled to pixels + the pixels' spectra) on 12 scenes
-                ─► score it, per pixel, on the held-out 13th ─► metrics.json / loss.png / workbook
+                ─► score it, per pixel, on the validation 13th ─► metrics.json / loss.png / workbook
 
 A "tile" is one patch: the patch-size x patch-size square that DINOv2 turns into one
 vector. Benchmark scenes are cropped (a few border rows/columns) to a whole number of

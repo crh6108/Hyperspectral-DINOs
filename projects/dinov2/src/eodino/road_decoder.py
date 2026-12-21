@@ -22,14 +22,14 @@ the hyperspectral cube (the same pixels DINOv2 sees). Nothing else of the cube r
 
 Protocol -- LEAVE ONE SCENE OUT (:func:`loso_folds`). The road benchmarks are the folds: for each
 scene in turn a fresh decoder is fitted on the labeled PIXELS of all the OTHER scenes and scored on
-every labeled pixel of the held-out scene, as a binary problem (road vs. labeled not-road; each scene
+every labeled pixel of the validation scene, as a binary problem (road vs. labeled not-road; each scene
 names its own road class). Unlabeled pixels (GT 0) are ignored. Tokens and pixels are standardized
 with statistics pooled over the TRAIN scenes only (like a scaler fitted on the train side). The
 backbone is never changed; only this decoder is trained, from scratch, once per fold.
 
 Caveat the protocol cannot remove: every scene has its OWN 3-channel PCA, so channel k of one scene
 is not the same spectral direction as channel k of another (and signs are arbitrary). The pixel
-branch therefore carries scene-specific information, and a held-out scene is a real domain shift.
+branch therefore carries scene-specific information, and a validation scene is a real domain shift.
 
 Training and prediction both work on WHOLE scenes: one optimizer step is one pass over one entire
 training scene (every labeled pixel of it counts, once), and an epoch visits every training scene once,
@@ -207,10 +207,19 @@ class DecoderConfig:
     weight_decay: float = 1e-4
     max_pos_weight: float = 10.0   # roads are rare: weight road pixels by (not-road / road), capped here
     seed: int = 0
+    val_every: int = 4         # score the validation scene's loss every this many steps; 0 = never
+
+
+def _scene_loss(logits: torch.Tensor, s: DeviceScene, pos_weight: torch.Tensor) -> torch.Tensor:
+    """Weighted BCE of a ``(H, W)`` logit map, averaged over the scene's LABELED pixels only."""
+    loss = F.binary_cross_entropy_with_logits(logits, s.road.float(), pos_weight=pos_weight, reduction="none")
+    m = s.lab.float()
+    return (loss * m).sum() / m.sum().clamp(min=1.0)
 
 
 def fit_decoder(model: RoadDecoder, train: list[DeviceScene], norm: Norm, cfg: DecoderConfig,
-                rng: np.random.Generator, history: list[float] | None = None) -> RoadDecoder:
+                rng: np.random.Generator, history: list[float] | None = None,
+                val: DeviceScene | None = None, val_history: list[float] | None = None) -> RoadDecoder:
     """Train on WHOLE scenes: one optimizer step = one forward/backward pass over one entire train scene.
 
     An epoch visits every train scene exactly once, in a freshly shuffled order, so every labeled pixel
@@ -221,6 +230,12 @@ def fit_decoder(model: RoadDecoder, train: list[DeviceScene], norm: Norm, cfg: D
 
     ``history`` (optional list) is extended with the training loss of every optimizer step, in order
     (``cfg.epochs * len(train)`` values): the curve that :func:`eodino.metrics.save_loss_plot` draws.
+
+    ``val`` (optional, with ``val_history``) is the VALIDATION scene, which in leave-one-scene-out is the
+    validation scene: every ``cfg.val_every`` optimizer steps (after steps ``val_every``, ``2 * val_every``,
+    ...) the model is put in eval mode, the scene's loss is computed in one no-grad pass with the SAME
+    ``pos_weight`` and labeled-pixel averaging as the training loss, and appended to ``val_history``.
+    It is only watched: it never changes the weights, the schedule or which weights are kept.
     """
     if not train:
         raise ValueError("fit_decoder needs at least one train scene")
@@ -231,22 +246,31 @@ def fit_decoder(model: RoadDecoder, train: list[DeviceScene], norm: Norm, cfg: D
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total)
     model.train()
-    losses = []                                                      # one detached scalar per step (no GPU sync)
+    losses, val_losses = [], []                                      # detached scalars (no GPU sync per step)
+    watch = val is not None and val_history is not None and cfg.val_every > 0
+    if watch:
+        v_tok, v_img = norm.tokens(val.tok)[None], norm.image(val.img)[None]     # standardized once, train stats
+    step = 0
     for _ in range(cfg.epochs):
         for i in rng.permutation(len(train)):
             s = train[int(i)]
             logits = model(norm.tokens(s.tok)[None], norm.image(s.img)[None])[0, 0]      # (H, W) for the whole scene
-            loss = F.binary_cross_entropy_with_logits(logits, s.road.float(), pos_weight=pos_weight,
-                                                      reduction="none")
-            m = s.lab.float()
-            loss = (loss * m).sum() / m.sum().clamp(min=1.0)
+            loss = _scene_loss(logits, s, pos_weight)
             losses.append(loss.detach())
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
             sched.step()
+            step += 1
+            if watch and step % cfg.val_every == 0:
+                model.eval()                                         # running BN statistics, as at prediction time
+                with torch.no_grad():
+                    val_losses.append(_scene_loss(model(v_tok, v_img)[0, 0], val, pos_weight))
+                model.train()
     if history is not None and losses:
         history.extend(round(v, 5) for v in torch.stack(losses).float().cpu().tolist())
+    if val_history is not None and val_losses:
+        val_history.extend(round(v, 5) for v in torch.stack(val_losses).float().cpu().tolist())
     return model.eval()
 
 
@@ -265,21 +289,21 @@ def loso_folds(scenes: list[SceneData], cfg: DecoderConfig | None = None,
     """Leave-one-scene-out: yield one result per scene, in order, as soon as its fold is finished.
 
     Fold ``n`` holds out ``scenes[n - 1]``: a fresh decoder is fitted on the labeled pixels of every
-    other scene, then asked for a road / not-road call on every pixel of the held-out scene, which is
+    other scene, then asked for a road / not-road call on every pixel of the validation scene, which is
     scored on that scene's labeled pixels. Yielding fold by fold lets the caller write each scene's
     files as it completes, so a long run that dies at fold 9 keeps the first 8.
 
     Each yielded dict holds:
-      * ``scene``     : the held-out scene's name;
+      * ``scene``     : the validation scene's name;
       * ``rec``       : the fold record (scene, train scenes, pixel counts, OA / AA / macro P, R, F1,
                         ``loss_curve``, ``skipped``) -- the layout of ``metrics.summarize_folds``;
-      * ``cm``        : the 2 x 2 confusion matrix over the held-out labeled pixels (row = truth,
+      * ``cm``        : the 2 x 2 confusion matrix over the validation labeled pixels (row = truth,
                         column = prediction; 0 = not road, 1 = road), or ``None`` if the fold was skipped;
       * ``prf``       : per-class ``(precision, recall, f1)`` arrays for ``cm``, or ``None``;
       * ``pred_px``   : ``(H, W)`` int8, ``1`` road / ``0`` not road for EVERY pixel of the scene (None if skipped);
       * ``scored_px`` : ``(H, W)`` bool, the labeled pixels the metrics count;
       * ``n_params``  : the decoder's parameter count.
-    A fold is skipped (not an error) when the train side lacks road or not-road pixels, or the held-out
+    A fold is skipped (not an error) when the train side lacks road or not-road pixels, or the validation
     scene has no labeled pixel.
     """
     cfg = cfg or DecoderConfig()
@@ -308,6 +332,8 @@ def loso_folds(scenes: list[SceneData], cfg: DecoderConfig | None = None,
             "oa": None, "aa": None, "precision": None, "recall": None, "f1": None,
             "skipped": None,
             "loss_curve": None,                                          # training loss per step (None if skipped)
+            "val_loss_curve": None,                                      # validation scene's loss every val_every steps
+            "val_every": cfg.val_every,
         }
         if tr_road == 0 or tr_lab - tr_road == 0:
             rec["skipped"] = "fewer than 2 classes (road / not road) among labeled train pixels"
@@ -323,7 +349,9 @@ def loso_folds(scenes: list[SceneData], cfg: DecoderConfig | None = None,
         model = RoadDecoder(in_dim, patch, spectral_ch=3, width=cfg.width, spec_width=cfg.spec_width).to(device)
         n_params = sum(q.numel() for q in model.parameters())
         rec["loss_curve"] = []                                           # fit_decoder fills it in
-        fit_decoder(model, train, norm, cfg, np.random.default_rng([cfg.seed, n]), history=rec["loss_curve"])
+        rec["val_loss_curve"] = []
+        fit_decoder(model, train, norm, cfg, np.random.default_rng([cfg.seed, n]), history=rec["loss_curve"],
+                    val=held if held.n_lab > 0 else None, val_history=rec["val_loss_curve"])
         road = predict_scene(model, norm.tokens(held.tok), norm.image(held.img)) >= 0.5      # (H, W) bool
 
         lab, truth = held.lab.cpu().numpy(), held.road.cpu().numpy()

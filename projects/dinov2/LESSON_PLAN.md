@@ -7,7 +7,7 @@
 > RETIRED design and have not been rewritten: **Lesson 4b Steps 2-3** (per-patch labels, split, CV
 > folds), **Lesson 7** (the `--labels` / `--head` / `--split` options and the scoring step), **Lesson 8**
 > (the three heads and `evaluate_folds`), **10a-10b** (the old 7-scene list; the workbook is now one
-> row per held-out scene plus a MEAN row) and **10d-10e** (`run_benchmark.sh` options, tests). For the
+> row per validation scene plus a MEAN row) and **10d-10e** (`run_benchmark.sh` options, tests). For the
 > current design read [README.md](README.md), [src/eodino/README.md](src/eodino/README.md) and the
 > docstrings of `road_decoder.py` and `scripts/infer.py`.
 
@@ -631,7 +631,7 @@ It does two jobs for each scene:
 > 🧠 **Concept — a frozen backbone and a head.** The DINOv2 model (the *backbone*) is never
 > changed here; it only turns every patch into a vector of numbers (an *embedding*). A small
 > separate model, the *head*, then learns to map those vectors to class labels. If a tiny head
-> can label held-out patches correctly, the embeddings must already separate the classes —
+> can label validation patches correctly, the embeddings must already separate the classes —
 > that is exactly what we are measuring.
 
 > **▶ How you run it**

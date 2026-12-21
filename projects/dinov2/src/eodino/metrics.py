@@ -30,7 +30,7 @@ aligned with the input PCA channels. ``mse`` is the literal comparison; ``mse_al
 first fits the best affine map recon -> input (least squares), which removes that
 arbitrariness and is the more interpretable number.
 
-Honesty note: the encoder sees the whole scene (so the held-out scene's pixels are visible to it
+Honesty note: the encoder sees the whole scene (so the validation scene's pixels are visible to it
 as context, with no labels), so scores are somewhat optimistic. Compare runs against each other.
 """
 from __future__ import annotations
@@ -234,8 +234,29 @@ def _pm(mean: float, std: Optional[float]) -> str:
     return f"{mean:.1%}" if std is None else f"{mean:.1%} ± {std:.1%}"
 
 
-def save_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
-    """Write ``metrics.json`` (the full summary) and ``metrics.png`` (one-page figure)."""
+def _pm_pct(mean: float, std: Optional[float]) -> str:
+    """'85% ± 12%' at whole-percent precision (bar labels), or '85%' without a spread."""
+    return f"{mean:.0%}" if std is None else f"{mean:.0%} ± {std:.0%}"
+
+
+def _fit_text(fig, t, max_px: float, min_size: float = 7.0) -> None:
+    """Shrink text ``t`` (in 0.5 pt steps) until it is no wider than ``max_px`` pixels, so it cannot
+    run into its neighbour. It stops at ``min_size``; nothing is ever cut or wrapped."""
+    r = fig.canvas.get_renderer()
+    while t.get_window_extent(r).width > max_px and t.get_fontsize() > min_size:
+        t.set_fontsize(t.get_fontsize() - 0.5)
+
+
+def save_report(summary: dict, out_dir: str | Path, title: str = "", subtitle: Optional[str] = None,
+                stem: str = "metrics") -> Path:
+    """Write ``<stem>.json`` (the full summary) and ``<stem>.png`` (one-page figure) into ``out_dir``.
+
+    ``stem`` defaults to ``metrics``. Headline cells that carry a spread show ``mean ± std`` as
+    percentages (the std is across folds, so a single-fold summary shows just the mean). A summary
+    over several folds also draws the class bars as the mean over folds, with their ± std.
+    ``subtitle`` is the grey line under the title; it defaults to the head and evaluation scheme,
+    which are metadata and so are not a headline cell (a long value there ran into its neighbour).
+    """
     import matplotlib
     matplotlib.use("Agg")                       # draw to files; no window needed
     import matplotlib.pyplot as plt
@@ -243,24 +264,33 @@ def save_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "metrics.json").write_text(json.dumps(summary, indent=2))
+    (out / f"{stem}.json").write_text(json.dumps(summary, indent=2))
 
     ids = summary["class_ids"]
     n = len(ids)
     conf = np.array(summary["confusion_matrix"], dtype=float)
     rowsum = conf.sum(axis=1, keepdims=True)
     norm = np.divide(conf, rowsum, out=np.zeros_like(conf), where=rowsum > 0)   # rows sum to 1
-    acc = np.array([np.nan if a is None else a for a in summary["class_accuracy"]])
-    labels = [str(i) for i in ids]
     folds = summary["n_folds"]
+    multi = folds > 1 and bool(summary.get("class_recall"))       # several folds: bars = mean over folds
+    if multi:
+        acc = np.array([np.nan if a is None else a for a in summary["class_recall"]])
+        acc_sd = list(summary.get("class_recall_std") or [None] * n)
+    else:
+        acc = np.array([np.nan if a is None else a for a in summary["class_accuracy"]])
+        acc_sd = [None] * n
+    labels = [str(c) for c in summary.get("class_names") or ids]
     split = summary.get("evaluation") or ("1 split" if folds == 1 else f"{folds}-fold CV")
     unit = "pixels" if summary.get("metric_unit") == "pixel" else "tiles"
+    if subtitle is None:
+        subtitle = f"{summary['classifier']} head  ·  {split}" + (f"  ·  mean ± std over {folds} folds" if folds > 1 else "")
 
     fig = plt.figure(figsize=(13, 6.6), facecolor=_SURFACE)
     gs = fig.add_gridspec(2, 2, height_ratios=[0.16, 1], width_ratios=[1.15, 1],
-                          left=0.06, right=0.97, top=0.93, bottom=0.10, hspace=0.30, wspace=0.28)
+                          left=0.06, right=0.97, top=0.865, bottom=0.10, hspace=0.34, wspace=0.28)
     fig.suptitle(title or "Road-detection metrics", x=0.06, y=0.985, ha="left",
                  fontsize=13, color=_INK, fontweight="bold")
+    fig.text(0.06, 0.93, subtitle, ha="left", va="top", fontsize=10, color=_INK2)
 
     # headline figures -------------------------------------------------------
     ax = fig.add_subplot(gs[0, :])
@@ -268,15 +298,18 @@ def save_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
     kpis = [
         ("Overall accuracy", _pm(summary["overall_accuracy"], summary.get("oa_std"))),
         ("Average class accuracy", _pm(summary["average_accuracy"], summary.get("aa_std"))),
-        ("Head / evaluation", f"{summary['classifier']} / {split}"),
-        (f"Test {unit} scored", f"{summary['n_scored_px' if unit == 'pixels' else 'n_scored_tiles']:,}"),
+        ("F1 (macro)", _pm(summary["f1"], summary.get("f1_std"))),
+        (f"Validation {unit} scored", f"{summary['n_scored_px' if unit == 'pixels' else 'n_scored_tiles']:,}"),
         ("Feature-recon MSE (aligned)", f"{summary['mse_aligned']:.4f}"),
     ]
+    fig.canvas.draw()                                             # a renderer, to measure the text
+    col_px = ax.get_window_extent().width / len(kpis)             # one headline cell's width
     for j, (name, val) in enumerate(kpis):
         x = j / len(kpis)
-        ax.text(x, 0.95, val, transform=ax.transAxes, fontsize=15, color=_INK,
-                fontweight="bold", va="top")
-        ax.text(x, 0.20, name, transform=ax.transAxes, fontsize=9.5, color=_INK2, va="top")
+        for y, s, size, kw in ((0.95, val, 15, {"fontweight": "bold", "color": _INK}),
+                               (0.20, name, 9.5, {"color": _INK2})):
+            _fit_text(fig, ax.text(x, y, s, transform=ax.transAxes, fontsize=size, va="top", **kw),
+                      0.92 * col_px)                              # leave a gutter before the next cell
 
     # confusion matrix (row-normalized colour; counts in the JSON) -------------
     ax = fig.add_subplot(gs[1, 0], facecolor=_SURFACE)
@@ -304,23 +337,26 @@ def save_report(summary: dict, out_dir: str | Path, title: str = "") -> Path:
     ax.barh(y, np.nan_to_num(acc), height=0.6, color=_BLUE)
     ax.set_yticks(y, [f"{l}  (n={s:,})" for l, s in zip(labels, summary["class_support"])])
     ax.invert_yaxis()
-    ax.set_xlim(0, 1.12)
+    ax.set_xlim(0, 1.3 if multi else 1.12)                       # room for "85% ± 12%" after a full bar
     ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0], ["0%", "25%", "50%", "75%", "100%"])
     ax.axvline(summary["overall_accuracy"], color=_INK2, lw=1, ls=(0, (4, 3)))
-    ax.text(summary["overall_accuracy"], -0.75, "overall", color=_INK2, fontsize=8,
-            ha="center", va="bottom")
-    ax.set_title("Class accuracy (recall" + (", pooled over folds)" if folds > 1 else ")"),
+    ax.set_ylim(n - 0.15, -0.5)                                   # a strip under the last bar for the label
+    ax.text(summary["overall_accuracy"], 0.01, "overall", color=_INK2, fontsize=8, ha="center", va="bottom",
+            transform=ax.get_xaxis_transform(),                   # inside the axes: above them it reached the headline row
+            bbox=dict(fc=_SURFACE, ec="none", pad=1.5))
+    ax.set_title("Class accuracy (recall" + (", mean ± std over folds)" if multi else
+                                              ", pooled over folds)" if folds > 1 else ")"),
                  loc="left", color=_INK, fontsize=11)
     ax.tick_params(colors=_INK2, length=0, labelsize=8.5)
     ax.grid(axis="x", color=_GRID, lw=0.8)
     ax.set_axisbelow(True)
     for s in ax.spines.values():
         s.set_visible(False)
-    for yi, a in zip(y, acc):
-        ax.text((0 if np.isnan(a) else a) + 0.015, yi, "no samples" if np.isnan(a) else f"{a:.0%}",
+    for yi, a, sd in zip(y, acc, acc_sd):
+        ax.text((0 if np.isnan(a) else a) + 0.015, yi, "no samples" if np.isnan(a) else _pm_pct(a, sd),
                 va="center", fontsize=8.5, color=_INK2)
 
-    path = out / "metrics.png"
+    path = out / f"{stem}.png"
     fig.savefig(path, dpi=160, facecolor=_SURFACE)
     plt.close(fig)
     return path
@@ -352,12 +388,13 @@ def _spread_labels(y: list[float], min_gap: float) -> list[float]:
 
 
 def _fold_label(fold) -> str:
-    """'Fold 3' for a fold NUMBER, the name itself for a fold that is named (e.g. a held-out scene)."""
+    """'Fold 3' for a fold NUMBER, the name itself for a fold that is named (e.g. a validation scene)."""
     return f"Fold {fold}" if isinstance(fold, (int, np.integer)) else str(fold)
 
 
 def save_loss_plot(per_fold: list[dict], out_path: str | Path, title: str = "",
-                   ylabel: str = "Training loss (weighted BCE)") -> Optional[Path]:
+                   ylabel: str = "Training loss (weighted BCE)", key: str = "loss_curve",
+                   every: int = 1) -> Optional[Path]:
     """Draw every cross-validation fold's training-loss curve on ONE set of axes; return the PNG path.
 
     ``per_fold`` is the ``per_fold`` list of a metrics summary; a record contributes a curve when it
@@ -370,19 +407,27 @@ def save_loss_plot(per_fold: list[dict], out_path: str | Path, title: str = "",
     not enough distinguishable hues and none is cycled: every curve is drawn in one neutral grey and
     the folds that end HIGHEST (the ones worth a look) are drawn in colour and named. A fold keeps its
     colour whatever the others do.
+
+    ``key`` picks which curve of each record is drawn and ``every`` is the number of optimizer steps
+    between its points: the default draws the per-step training loss; ``key="val_loss_curve", every=4``
+    draws the validation loss scored every 4th step (x is always the optimizer step; the trailing mean
+    then runs over points, not steps, and the subtitle says so).
     """
-    curves = [(r.get("fold", i + 1), np.asarray(r["loss_curve"], dtype=np.float64))
-              for i, r in enumerate(per_fold) if r.get("loss_curve")]
+    curves = [(r.get("fold", i + 1), np.asarray(r[key], dtype=np.float64))
+              for i, r in enumerate(per_fold) if r.get(key)]
     if not curves:
         return None
+    every = max(int(every), 1)
+    what = "step" if every == 1 else f"evaluation (every {every} steps)"
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    steps = max(len(v) for _, v in curves)
-    win = max(1, steps // 15)                                  # ~7% of the run
+    n_pts = max(len(v) for _, v in curves)
+    steps = n_pts * every                                      # x extent, in optimizer steps
+    win = max(1, n_pts // 15)                                  # ~7% of the run
     many = len(curves) > len(_CAT)
     ends = [float(_trailing_mean(v, win)[-1]) for _, v in curves]
     if many:                                                   # grey context + the highest-ending folds in colour
@@ -402,9 +447,9 @@ def save_loss_plot(per_fold: list[dict], out_path: str | Path, title: str = "",
     order = sorted(range(len(curves)), key=lambda j: j in top)    # draw the highlighted folds LAST (on top)
     for j in order:
         (fold, v), c = curves[j], colors[j]
-        x = np.arange(1, len(v) + 1)
+        x = np.arange(1, len(v) + 1) * every
         hot = j in top
-        ax.plot(x, v, color=c, lw=0.8, alpha=0.28 if hot else 0.14, solid_capstyle="round")   # raw, every step
+        ax.plot(x, v, color=c, lw=0.8, alpha=0.28 if hot else 0.14, solid_capstyle="round")   # raw, every point
         ax.plot(x, _trailing_mean(v, win), color=c, lw=2.0 if hot else 1.2, alpha=1.0 if hot else 0.8,
                 solid_capstyle="round", label=_fold_label(fold) if hot else None)
     ax.set_ylim(0, float(max(v.max() for _, v in curves)) * 1.05)          # the true max: never clip a step
@@ -414,7 +459,7 @@ def save_loss_plot(per_fold: list[dict], out_path: str | Path, title: str = "",
         ys = _spread_labels([smooth_end[j] for j in idx], 0.055 * ax.get_ylim()[1])
         for j, y1 in zip(idx, ys):
             (fold, v), c, y0 = curves[j], colors[j], smooth_end[j]
-            ax.annotate(_fold_label(fold), xy=(len(v), y0), xytext=(steps * 1.015, y1), color=_INK,
+            ax.annotate(_fold_label(fold), xy=(len(v) * every, y0), xytext=(steps * 1.015, y1), color=_INK,
                         fontsize=9, va="center", annotation_clip=False,
                         arrowprops=dict(arrowstyle="-", color=c, lw=0.8, shrinkA=0, shrinkB=0)
                         if abs(y1 - y0) > 0.02 * ax.get_ylim()[1] else None)
@@ -434,7 +479,8 @@ def save_loss_plot(per_fold: list[dict], out_path: str | Path, title: str = "",
              color=_INK, fontweight="bold")
     sub = (f"One curve per fold ({len(curves)}): coloured = the {len(top)} that end highest, grey = the rest.\n"
            if many else f"One curve per fold ({len(curves)}).\n")
-    fig.text(0.085, 0.915, sub + f"Bold = trailing mean over {win} steps; faint = every step.",
+    unit = ("step" if every == 1 else "evaluation") + ("" if win == 1 else "s")
+    fig.text(0.085, 0.915, sub + f"Bold = trailing mean over {win} {unit}; faint = every {what}.",
              ha="left", va="top", fontsize=9.5, color=_INK2, linespacing=1.5)
     fig.savefig(out, dpi=160, facecolor=_SURFACE)
     plt.close(fig)
@@ -454,8 +500,8 @@ def _running_window(steps: int) -> int:
 
 def _draw_loss(ax, y: np.ndarray, color: str, lw: float, label: str | None = None, band=None):
     x = np.arange(1, len(y) + 1)
-    if band is not None:
-        ax.fill_between(x, band[0], band[1], color=_GREY, alpha=0.28, lw=0, label="min to max across folds")
+    if band is not None:        # the spread takes the colour of its own line: pale and a little see-through
+        ax.fill_between(x, band[0], band[1], color=color, alpha=0.2, lw=0, label="min to max across folds")
     ax.plot(x, y, color=color, lw=lw, solid_capstyle="round", label=label)
 
 
@@ -502,9 +548,9 @@ def save_scene_loss_plots(loss_curve, out_dir: str | Path, scene: str = "",
     paths = {}
     for kind, y, title, sub, lw in (
             ("true", v, f"Training loss, every step{name}",
-             f"Held-out fold{name}. One point per optimizer step{note}: the loss of one whole training scene.", 1.2),
+             f"Validation fold{name}. One point per optimizer step{note}: the loss of one whole training scene.", 1.2),
             ("running", _trailing_mean(v, win), f"Training loss, running mean{name}",
-             f"Held-out fold{name}. Trailing mean of the true loss over the last {win} steps{note}.", 2.0)):
+             f"Validation fold{name}. Trailing mean of the true loss over the last {win} steps{note}.", 2.0)):
         fig, ax = _loss_axes(title, sub, "Training loss (weighted BCE)", len(v), float(y.max()))
         _draw_loss(ax, y, _BLUE, lw)
         p = out / f"loss_curve_{kind}.png"

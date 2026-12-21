@@ -176,6 +176,16 @@ def test_save_loss_plot_draws_every_fold_on_one_plot():
         assert len(plt.get_fignums()) == before                    # the figure was closed (no leak)
 
 
+def test_save_loss_plot_draws_the_validation_curve_on_a_step_axis_with_its_spacing():
+    recs = [{"fold": f"Scene{i}", "val_loss_curve": r["loss_curve"][:25], "loss_curve": r["loss_curve"]}
+            for i, r in enumerate(_fake_folds(3), 1)]
+    with tempfile.TemporaryDirectory() as d:
+        png = metrics.save_loss_plot(recs, Path(d) / "val_loss.png", title="v", key="val_loss_curve", every=4)
+        assert png is not None and png.stat().st_size > 5000
+        assert metrics.save_loss_plot([{**r, "val_loss_curve": None} for r in recs], Path(d) / "n.png",
+                                      key="val_loss_curve", every=4) is None      # no validation curve -> no file
+
+
 def test_save_loss_plot_skips_folds_without_a_curve_and_returns_none_when_there_are_none():
     with tempfile.TemporaryDirectory() as d:
         assert metrics.save_loss_plot(_fake_folds(3, skipped=(2,)), Path(d) / "a.png") is not None

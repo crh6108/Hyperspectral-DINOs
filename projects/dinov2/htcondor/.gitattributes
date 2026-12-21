@@ -1,0 +1,4 @@
+*.sh  text eol=lf
+*.sub text eol=lf
+runs.txt text eol=lf
+Dockerfile text eol=lf

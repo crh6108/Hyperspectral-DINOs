@@ -8,13 +8,14 @@ Road detection with a frozen DINOv2, scored LEAVE-ONE-SCENE-OUT over the 13 road
      embeddings upsampled to pixels, fused with the pixels' own spectral values, classified by an
      MLP with a 2-unit hidden layer) is trained on the labeled pixels of the OTHER scenes, on whole
      scenes at a time (one optimizer step per scene, no cropping);
-  3. that decoder labels every pixel of the held-out scene, scored road vs labeled-not-road.
+  3. that decoder labels every pixel of the validation scene, scored road vs labeled-not-road.
 
 Per scene it writes <out>/<Scene>/: the picture panel, metrics.json / metrics.png, and the road masks
 (road_pred.png, road_gt.png, road_compare.png) and that fold's training loss twice, as loss_curve_true.png
 (every step) and loss_curve_running.png (trailing mean). Once per run it writes, in <out>/: loss.png (every
 fold on one plot), and loss_average_true.png / loss_average_running.png (the average over folds of the true
-loss, and of the running means). The curves are also stored in each metrics.json.
+loss, and of the running means), and val_loss.png: the same plot for the VALIDATION loss, i.e. the validation
+scene's loss, scored every --val-every (default 4) optimizer steps. The curves are also stored in each metrics.json.
 
 Meta's official weights (downloads them; needs internet):
   python scripts/infer.py --data data/hs_bench_road --out outputs/road_loso
@@ -65,6 +66,9 @@ def parse_args():
     p.add_argument("--decoder-epochs", type=int, default=25,
                    help="passes over the train scenes, per fold. The decoder trains on WHOLE scenes: one "
                         "optimizer step per scene, so a fold of 12 train scenes takes 12 steps per epoch")
+    p.add_argument("--val-every", type=int, default=4,
+                   help="score the validation scene's loss every N optimizer steps and "
+                        "draw it in val_loss.png; 0 turns it off. Watched only: it never changes training")
     p.add_argument("--decoder-width", type=int, default=64,
                    help="channels of the decoder's first layer (later stages halve it)")
     p.add_argument("--seed", type=int, default=0, help="seed for the decoder (and the random init)")
@@ -123,6 +127,8 @@ def main():
         raise SystemExit("--random-init uses untrained weights, so it cannot be combined with --checkpoint")
     if args.decoder_epochs < 1 or args.decoder_width < 4:
         raise SystemExit("--decoder-epochs must be >= 1 and --decoder-width >= 4")
+    if args.val_every < 0:
+        raise SystemExit("--val-every must be >= 0 (0 = no validation loss)")
     data, out_dir = Path(args.data), Path(args.out)
     scenes = find_scenes(data, roads.load_subset(args.subset), args.only)
 
@@ -175,17 +181,20 @@ def main():
         torch.cuda.empty_cache()
 
     # ---- 2. leave-one-scene-out ------------------------------------------------------
-    cfg = road_decoder.DecoderConfig(width=args.decoder_width, epochs=args.decoder_epochs, seed=args.seed)
+    cfg = road_decoder.DecoderConfig(width=args.decoder_width, epochs=args.decoder_epochs, seed=args.seed,
+                                    val_every=args.val_every)
     in_dim = sd_list[0].tokens.shape[1]
     by_name = {s.name: s for s in sd_list}
     print(f"Leave-one-scene-out: {len(sd_list)} folds, train on the other {len(sd_list) - 1} scenes each")
-    fold_recs, rows = [], []
+    fold_recs, rows, cms, prfs = [], [], [], []
     for res in road_decoder.loso_folds(sd_list, cfg):
         name, rec = res["scene"], res["rec"]
         fold_recs.append(rec)
         if res["cm"] is None:
             print(f"  fold {rec['fold']:>2}/{len(sd_list)}  {name:18s} SKIPPED: {rec['skipped']}")
             continue
+        cms.append(res["cm"])
+        prfs.append(res["prf"])
         sd = by_name[name]
         summary = road_decoder.fold_summary(res, cfg, in_dim, args.patch_size)
         crop, labeled_removed = crops[name]
@@ -195,8 +204,9 @@ def main():
         summary.update(mses[name])
         summary.update({"model": args.model, "weights": weights, "patch_size": args.patch_size,
                         "scene": name, "patches_total": int(sd.grid[0] * sd.grid[1]), "tiling": info})
-        metrics.save_report(summary, out_dir / name,
-                            title=f"{name}  --  road head, held out of {len(sd_list) - 1}-scene training -- {args.model} ({weights})")
+        metrics.save_report(summary, out_dir / name, title=f"{name}  --  {args.model} ({weights})",
+                            subtitle=f"road head  ·  leave-one-scene-out  ·  validation scene: {name}, "
+                                     f"trained on the other {len(rec['train_scenes'])} scenes")
         masks = roads.pixel_road_masks(res["pred_px"], res["scored_px"], sd.gt, sd.road_class)
         roads.save_road_masks(masks, out_dir / name, sd.road_class)
         metrics.save_scene_loss_plots(rec["loss_curve"], out_dir / name, scene=name,
@@ -212,16 +222,37 @@ def main():
         title=f"Road decoder training loss -- leave-one-scene-out, {len(sd_list)} folds")
     if loss_png:
         print(f"Training-loss plot (every fold) -> {loss_png}")
+    val_png = metrics.save_loss_plot(                                        # same look, validation scene's loss
+        [{**r, "fold": r["held_out"]} for r in fold_recs], out_dir / "val_loss.png",
+        title=f"Road decoder validation loss -- leave-one-scene-out, {len(sd_list)} folds",
+        ylabel="Validation loss (weighted BCE)", key="val_loss_curve", every=args.val_every)
+    if val_png:
+        print(f"Validation-loss plot (every fold, every {args.val_every} steps) -> {val_png}")
     avg = metrics.save_average_loss_plots(fold_recs, out_dir)                # same folder as the workbook
     if avg:
         print(f"Average loss plots (true, running mean) -> {avg['true']}, {avg['running']}")
     (out_dir / "loso.json").write_text(json.dumps({
         "scheme": "leave-one-scene-out", "scenes": [s.name for s in sd_list],
         "road_class": {s.name: s.road_class for s in sd_list}, "seed": args.seed,
-        "folds": [{k: v for k, v in r.items() if k != "loss_curve"} for r in fold_recs]}, indent=2))
+        "folds": [{k: v for k, v in r.items() if k not in ("loss_curve", "val_loss_curve")}
+                  for r in fold_recs]}, indent=2))
+    if len(rows) > 1:                                                         # the across-scene picture, with mean ± std
+        scored = [r for r in fold_recs if not r["skipped"]]
+        agg = metrics.summarize_folds(
+            "road", [0, 1], np.sum(cms, axis=0),
+            [{k: v for k, v in r.items() if k not in ("loss_curve", "val_loss_curve")} for r in fold_recs],
+            prfs, [r["oa"] for r in scored], [r["aa"] for r in scored], len(fold_recs))
+        agg.update({"metric_unit": "pixel", "class_names": ["not road", "road"], "n_scored_px": int(np.sum(cms)),
+                    "evaluation": "leave-one-scene-out", "model": args.model, "weights": weights,
+                    "mse_aligned": float(np.nanmean([r["mse_aligned"] for r in rows]))})
+        metrics.save_report(agg, out_dir, stem="metrics_all_scenes",
+                            title=f"All {len(rows)} validation scenes  --  {args.model} ({weights})",
+                            subtitle=f"road head  ·  leave-one-scene-out  ·  mean ± std over {len(rows)} validation "
+                                     f"scenes; confusion matrix pooled over their pixels")
+        print(f"Across-scene metrics (mean ± std) -> {out_dir / 'metrics_all_scenes.png'}")
     if rows:
         mean = lambda k: float(np.mean([r[k] for r in rows]))                        # noqa: E731
-        print(f"Mean over {len(rows)} held-out scene(s): OA {mean('overall_accuracy'):.4f} | "
+        print(f"Mean over {len(rows)} validation scene(s): OA {mean('overall_accuracy'):.4f} | "
               f"AA {mean('average_accuracy'):.4f} | P {mean('precision'):.4f} | R {mean('recall'):.4f} | "
               f"F1 {mean('f1'):.4f}")
 

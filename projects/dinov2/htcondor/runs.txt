@@ -1,0 +1,2 @@
+random_nopretrain_ps7_s0, random, 0, 25, 8000, Medium
+scratch_pretrain_ps7_s0, scratch, 0, 25, 40000, Long

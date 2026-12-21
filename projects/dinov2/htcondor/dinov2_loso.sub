@@ -1,0 +1,49 @@
+# HTCondor submit file for OSPool (access point: ap40.uw.osg-htc.org).
+# One job per row of runs.txt:  name, mode, seed, epochs, gpu_mem, length
+#
+#   name      run name (the results come back as results_<name>.tar.gz)
+#   mode      random   randomly initialised backbone, NO pretraining
+#             scratch  randomly initialised backbone, WITH self-supervised pretraining, then scored
+#   seed      decoder / random-init seed
+#   epochs    decoder epochs per fold
+#   gpu_mem   minimum GPU memory in MB (random: 8000 is plenty; scratch: SSL at patch 7 is heavy)
+#   length    Medium (up to 20 h) or Long (up to 40 h): the +JobDurationCategory of the job
+#
+#   condor_submit dinov2_loso.sub
+#   condor_q                         # watch the queue
+#   condor_q -better-analyze <id>    # why a job is still idle
+#
+# Everything is in the same folder (made by htcondor/make_bundle.sh): this file, run_job.sh, runs.txt,
+# dinov2_code.tar.gz, road_data.tar.gz, pca_tiles.tar.gz and an empty logs/ folder.
+
+universe        = container
+# Stock PyTorch image: run_job.sh adds the packages it lacks (matplotlib, scikit-learn, omegaconf,
+# fvcore, xformers, ...) when the worker has outbound internet. For a worker without it, build
+# htcondor/Dockerfile, push it, and put its docker:// name here (see htcondor/README.md).
+container_image = docker://pytorch/pytorch:2.8.0-cuda12.6-cudnn9-runtime
+
+executable      = run_job.sh
+arguments       = "$(name) $(mode) $(seed) $(epochs)"
+# SSL batch per GPU for the 'scratch' mode. Lower it if the SSL step runs out of GPU memory.
+environment     = "SSL_BATCH=8"
+
+# Code + prepared scenes + unlabeled tiles all come from this folder (about 250 MB in total).
+should_transfer_files   = YES
+when_to_transfer_output = ON_EXIT
+transfer_input_files    = dinov2_code.tar.gz, road_data.tar.gz, pca_tiles.tar.gz
+transfer_output_files   = results_$(name).tar.gz
+
+log    = logs/$(name).log
+output = logs/$(name).out
+error  = logs/$(name).err
+
+# One GPU with at least $(gpu_mem) MB. The CUDA 12.6 image needs a driver that supports 12.6.
+request_gpus   = 1
+require_gpus   = (Capability >= 7.0) && (DriverVersion >= 12.6) && (GlobalMemoryMb >= $(gpu_mem))
+request_cpus   = 6
+request_memory = 24 GB
+request_disk   = 30 GB
+
++JobDurationCategory = "$(length)"
+
+queue name, mode, seed, epochs, gpu_mem, length from runs.txt
